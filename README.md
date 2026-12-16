@@ -41,10 +41,42 @@ Queue wait is clamped, never extended; a TTL that cannot fit is refused.
 ## Commands
 
 ```text
-price | ladder | refresh-pricing | preflight | plan | launch | poll | teardown | audit-live | ledger
+price | ladder | refresh-pricing | preflight | plan | launch | poll | teardown | audit-live | ledger | route | roi
 ```
 
-`plan` and `launch --dry-run` print the exact create command, startup script path, queue wait and teardown command with zero gcloud calls. `--now` overrides the clock for dry runs only. Omit `--zone` to take the cheapest safe zone from the ladder. Shell wrappers (Bash 3.2): `source bin/tpu_exp_lib.sh` then `tpu_price`, `tpu_best_zone`, `tpu_launch`, `tpu_qr_poll`, `tpu_teardown`, `tpu_audit_live`.
+`plan` and `launch --dry-run` print the exact create command, startup script path, queue wait and teardown command with zero gcloud calls. `--now` overrides the clock for dry runs only. Omit `--zone` to take the cheapest safe zone from the ladder. Shell wrappers (Bash 3.2): `source bin/tpu_exp_lib.sh` then `tpu_price`, `tpu_best_zone`, `tpu_launch`, `tpu_qr_poll`, `tpu_teardown`, `tpu_audit_live`, `tpu_iac_route`, `tpu_iac_roi`.
+
+## Workload routing and the Factory ROI gate
+
+Decide where a job runs, and whether it pays for itself, before spending on a TPU. Both commands make zero cloud calls.
+
+| Placement | `--pattern` |
+|---|---|
+| `tpu` | `batched_calibration`, `dense_matmul`, `batched_discrete_enum`, `full_model_ste`, `homogeneous_eval` |
+| `cpu` | `irregular_constrained`, `lp_kkt_polish`, `exact_certification`, `branch_heavy_search`, `orchestration` |
+| `apple_silicon_mlx` | `mlx_packed_inference`, `mlx_goodput_eval`, `mlx_parity_check` |
+
+```bash
+tpu-iac route --spec '{"pattern": "homogeneous_eval", "model": "Qwen/Qwen2.5-7B-Instruct"}' --compile-share-est 0.2
+tpu-iac route --pattern lp_kkt_polish --strict        # exit 2: CPU work
+
+# Offline cost of quantizing Qwen/Qwen2.5-7B-Instruct against what it saves in serving.
+tpu-iac roi --accelerator v6e-8 --zone us-south1-a --ttl-min 120 \
+  --compile-overhead-usd 1 --failed-alloc-usd 0.5 --eval-usd 2 --verification-usd 1 \
+  --decode-work-ratio 0.6 --baseline-cost-per-1m-tokens 0.20 --lifetime-tokens-millions 5000 \
+  --validated-improvements 3 --min-factory-roi 3 --min-validated-per-usd 0.1
+
+tpu-iac preflight --type v6e-8 --zone us-south1-a --ttl-min 60 --workload-pattern full_model_ste \
+  --expected-savings-usd 400 --min-factory-roi 3
+```
+
+- `--strict` gates TPU spend: a `cpu` or `apple_silicon_mlx` pattern exits 2 unless **both** `--allow-tpu-override` and `--has-cpu-comparator` are given. `preflight --workload-pattern` always applies this rule.
+- `all_in_offline_cost_usd` = TPU compute + compile overhead + failed allocations + eval + verification. Take TPU compute from exactly one of `--tpu-compute-usd`, `--accelerator/--zone/--ttl-min`, or `--ledger FILE`. Other components left out count as $0 and are listed in a warning.
+- `factory_roi` = expected lifetime inference savings / all-in cost. Savings come from `--expected-savings-usd`, or `baseline $/1M tokens x lifetime million tokens x (1 - decode work ratio)`, where the ratio is optimized / baseline decode work.
+- `search_productivity_per_usd` = validated improvements / all-in cost. `--trials-per-min` is reported as secondary and never gates.
+- `--min-factory-roi` and `--min-validated-per-usd` exit 2 when violated, or when the inputs needed to prove them are missing.
+- `preflight` only knows this launch's reserved cost, so its ROI is an upper bound; use `roi` for the all-in figure.
+- `roi --ledger` counts every row in the file, so use one ledger (`TPU_IAC_LEDGER`) per campaign. Open and `unobserved` runs count at their reserved cost. Rows may carry `failed_create_usd` and `validated_improvements` increments; `tpu-iac ledger` then also reports `failed_create_usd` and `validated_improvements_per_usd`.
 
 ## Four-layer teardown
 
