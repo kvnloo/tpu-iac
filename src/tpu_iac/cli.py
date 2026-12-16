@@ -600,6 +600,7 @@ def open_reservations(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def ledger_reserve(quote: Dict[str, Any], run: Dict[str, Any], path: Optional[Any] = None, now: Optional[dt.datetime] = None) -> Dict[str, Any]:
     record = {
         "event": "reserved", "run_id": run["run_id"], "ts": iso(now or utcnow()), "name": run["node"], "qr": run.get("qr"),
+        "project": run.get("project"),
         "type": quote["type"], "zone": quote["zone"], "region": quote["region"], "market": quote["market"],
         "chips": quote["chips"], "rate_usd_per_chip_hr": quote["rate_usd_per_chip_hr"], "ttl_min": quote["ttl_min"],
         "transfer_usd": quote["transfer_usd"], "reserved_usd": quote["reserved_usd"], "ceiling_usd": quote["ceiling_usd"],
@@ -607,6 +608,47 @@ def ledger_reserve(quote: Dict[str, Any], run: Dict[str, Any], path: Optional[An
     }
     ledger_append(record, path)
     return record
+
+
+def bind_reservation(
+    run_id: str,
+    path: Optional[Any] = None,
+    project: Optional[str] = None,
+    zone: Optional[str] = None,
+    node: Optional[str] = None,
+    qr: Optional[str] = None,
+    name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fail closed unless RUN_ID names exactly one OPEN reservation whose recorded identity matches the caller's.
+
+    Called before any cloud call, so a mistyped or reused run id can neither poll nor delete another run's resources.
+    Only the fields the caller supplies are compared: ``node`` and ``qr`` must equal the reservation's, ``name`` may be
+    either of them, ``zone`` must match, and ``project`` must match when the reservation recorded one (older rows did
+    not). Unknown, settled, duplicated and mismatching ids raise ``Refusal``; the read happens under the ledger lock.
+    """
+    def txn(rows: List[Dict[str, Any]]) -> Tuple[Tuple[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
+        if any(r.get("event") == "settled" and r.get("run_id") == run_id for r in rows):
+            return ("settled", []), []
+        return ("open", [r for r in rows if r.get("event") == "reserved" and r.get("run_id") == run_id]), []
+
+    status, matches = ledger_txn(txn, path)
+    if status == "settled":
+        raise Refusal("run id %r is already settled; refusing to act on it" % run_id, "run_settled")
+    if not matches:
+        raise Refusal("run id %r has no open reservation in the ledger" % run_id, "unknown_run_id")
+    if len(matches) > 1:
+        raise Refusal("run id %r matches %d reservations; refusing ambiguous target" % (run_id, len(matches)), "ambiguous_run_id")
+    res = matches[0]
+    checks = [("project", project, res.get("project"), project is not None and bool(res.get("project"))),
+              ("zone", zone, res.get("zone"), zone is not None and bool(res.get("zone"))),
+              ("node", node, res.get("name"), node is not None),
+              ("qr", qr, res.get("qr"), qr is not None)]
+    bad = ["%s %r != reserved %r" % (field, got, want) for field, got, want, active in checks if active and got != want]
+    if name is not None and name not in (res.get("name"), res.get("qr")):
+        bad.append("name %r is neither reserved node %r nor qr %r" % (name, res.get("name"), res.get("qr")))
+    if bad:
+        raise Refusal("run id %r does not match the supplied resource: %s" % (run_id, "; ".join(bad)), "run_mismatch")
+    return res
 
 
 def ledger_mark_ready(
@@ -1151,7 +1193,7 @@ def execute_launch(
     """
     gcloud = gcloud or run_gcloud
     spawn = spawn or spawn_watchdog
-    run = {"run_id": uuid.uuid4().hex, "node": plan["node"], "qr": plan["qr"]}
+    run = {"run_id": uuid.uuid4().hex, "node": plan["node"], "qr": plan["qr"], "project": plan["project"]}
     ledger_reserve(quote, run)
     atomic_write(Path(plan["startup_path"]), plan["startup_script"], 0o700)
     result: Dict[str, Any] = {"run_id": run["run_id"], "name": plan["node"], "qr": plan["qr"], "state": None, "ok": False,
@@ -1462,6 +1504,8 @@ def cmd_poll(args: argparse.Namespace) -> int:
     project = args.project or os.environ.get("GCP_PROJECT_ID", "")
     if not project:
         raise Refusal("--project or GCP_PROJECT_ID required", "env_missing")
+    if args.run_id:
+        bind_reservation(args.run_id, project=project, zone=args.zone, name=args.name)
     polled = poll_state(project, args.zone, args.name, "vm" if args.vm else "qr", args.timeout_min, args.interval_s)
     if polled["outcome"] == "ready":
         polled["ledger_recorded"] = ledger_mark_ready(args.run_id or None, name=args.name, source="poll", observed_state=polled["state"])
@@ -1475,6 +1519,9 @@ def cmd_teardown(args: argparse.Namespace) -> int:
         raise Refusal("--project or GCP_PROJECT_ID required", "env_missing")
     if bool(args.name) == bool(args.prefix):
         raise Refusal("give exactly one of --name or --prefix", "bad_args")
+    run_id = getattr(args, "run_id", "") or None
+    if run_id and args.prefix:
+        raise Refusal("--run-id names one reservation and cannot be combined with --prefix", "bad_args")
     if args.prefix:
         if len(args.prefix) < 4:
             raise Refusal("--prefix must be at least 4 characters", "bad_prefix")
@@ -1496,6 +1543,8 @@ def cmd_teardown(args: argparse.Namespace) -> int:
         return EXIT_OK if all(r["confirmed_gone"] for r in results) else EXIT_ERROR
     qr = args.name if args.queued else None
     node = (args.node_id or (args.name[:-3] if args.name.endswith("-qr") else args.name)) if args.queued else args.name
+    if run_id:
+        bind_reservation(run_id, project=None if project == "<GCP_PROJECT_ID>" else project, zone=args.zone, node=node, qr=qr)
     if args.dry_run:
         cmds = []
         if qr:
@@ -1505,7 +1554,6 @@ def cmd_teardown(args: argparse.Namespace) -> int:
         emit(args, payload, lambda p: "\n".join(p["commands"]))
         return EXIT_OK
     outcome = delete_targets(project, args.zone, qr, node)
-    run_id = getattr(args, "run_id", "") or None
     if outcome["confirmed_gone"]:
         ledger_settle(node, "teardown", run_id=run_id)
     else:

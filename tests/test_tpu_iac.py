@@ -1310,6 +1310,8 @@ class OwnedCloud:
         res = self.resources.get(name)
         if res is None:
             return iac.Proc(1, "", "NOT_FOUND: resource was not found")
+        if any(a.startswith("--format=value(") for a in args):
+            return iac.Proc(0, res["state"], "")
         if res["kind"] == "qr":
             body = {"name": "projects/p/locations/z/queuedResources/" + name, "state": {"state": res["state"]},
                     "tpu": {"nodeSpec": [{"node": {"labels": res["labels"]}}]}}
@@ -1518,6 +1520,186 @@ class TestOwnershipGatedCleanup:
         out, _ = launch_with(pricing, cloud, fake_clock)
         assert out["outcome"] == "failed" and len(cloud.deletes) == 2 and cloud.resources == {}
         assert settled_only(out)["usage"] == "unobserved"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A2: bind an explicit run_id to the reservation's recorded identity before polling or any destructive teardown
+# ---------------------------------------------------------------------------------------------------------------
+
+ZONE = "us-south1-a"
+
+
+def reserve_in(pricing, run_id, project="proj-a", name="exp1", qr=None, zone=ZONE):
+    quote = iac.price_quote(pricing, "v6e-8", zone, 60)
+    iac.ledger_reserve(quote, {"run_id": run_id, "node": name, "qr": qr if qr is not None else name + "-qr", "project": project}, now=NOW)
+
+
+def owned_pair(name="exp1", qr=None):
+    return {(qr or name + "-qr"): {"kind": "qr", "labels": {}, "state": "ACTIVE", "node": name},
+            name: {"kind": "vm", "labels": {}, "state": "READY"}}
+
+
+class TestRunIdBinding:
+    def teardown(self, monkeypatch, cloud, *extra, name="exp1-qr", zone=ZONE, project="proj-a", queued=True):
+        monkeypatch.setattr(iac, "run_gcloud", cloud)
+        argv = ["teardown", "--project", project, "--zone", zone, "--name", name, "--json"] + (["--queued"] if queued else [])
+        return iac.main(argv + list(extra))
+
+    def assert_refused(self, code, cloud, capsys, reason):
+        assert code == iac.EXIT_REFUSED
+        assert "REFUSED[%s]" % reason in capsys.readouterr().err
+        assert cloud.calls == [] and cloud.deletes == []
+
+    def test_reservation_records_project_at_launch(self, pricing, fake_clock):
+        cloud = OwnedCloud()
+        out, plan = launch_with(pricing, cloud, fake_clock, wait=False)
+        assert rows_of("reserved", out["run_id"])[0]["project"] == plan["project"]
+
+    def test_matching_identity_tears_down_and_settles_exact_run(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        reserve_in(pricing, "r-b", name="other")
+        cloud = OwnedCloud(resources=owned_pair())
+        assert self.teardown(monkeypatch, cloud, "--run-id", "r-a") == iac.EXIT_OK
+        assert [delete_kind(c) for c in cloud.deletes] == ["qr", "vm"] and cloud.resources == {}
+        assert [r["run_id"] for r in rows_of("settled")] == ["r-a"]
+        assert [r["run_id"] for r in iac.open_reservations(iac.ledger_read())] == ["r-b"]
+
+    @pytest.mark.parametrize("kw,extra", [
+        (dict(name="other", queued=False), []),                       # wrong node
+        (dict(name="exp1-qr"), ["--node-id", "wrongnode"]),            # wrong node via --node-id
+        (dict(name="wrong-qr", queued=True), ["--node-id", "exp1"]),   # wrong QR, right node
+        (dict(zone="us-east1-d"), []),                                 # wrong zone
+        (dict(project="proj-b"), []),                                  # wrong project
+        (dict(name="exp1-qr", queued=False), []),                      # QR name passed as a VM
+    ])
+    def test_mismatched_identity_refuses_with_zero_cloud_calls(self, pricing, monkeypatch, capsys, kw, extra):
+        reserve_in(pricing, "r-a")
+        cloud = OwnedCloud(resources=owned_pair())
+        code = self.teardown(monkeypatch, cloud, "--run-id", "r-a", *extra, **kw)
+        self.assert_refused(code, cloud, capsys, "run_mismatch")
+        assert set(cloud.resources) == {"exp1", "exp1-qr"}
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved"]
+
+    def test_reused_names_cannot_cross_runs(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-old")
+        iac.ledger_settle("exp1", "teardown", run_id="r-old", now=NOW)
+        reserve_in(pricing, "r-new", qr="exp1-v2-qr")
+        cloud = OwnedCloud(resources=owned_pair(qr="exp1-qr"))
+        # the old run is settled; the new run reuses the node name but owns a different QR
+        self.assert_refused(self.teardown(monkeypatch, cloud, "--run-id", "r-old"), cloud, capsys, "run_settled")
+        self.assert_refused(self.teardown(monkeypatch, cloud, "--run-id", "r-new"), cloud, capsys, "run_mismatch")
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "settled", "reserved"]
+
+    def test_settled_and_unknown_ids_refuse_with_zero_cloud_calls(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        iac.ledger_settle("exp1", "teardown", run_id="r-a", now=NOW)
+        cloud = OwnedCloud(resources=owned_pair())
+        self.assert_refused(self.teardown(monkeypatch, cloud, "--run-id", "r-a"), cloud, capsys, "run_settled")
+        self.assert_refused(self.teardown(monkeypatch, cloud, "--run-id", "ghost"), cloud, capsys, "unknown_run_id")
+        assert len(rows_of("settled")) == 1
+
+    def test_unknown_id_with_empty_ledger_refuses(self, monkeypatch, capsys):
+        cloud = OwnedCloud(resources=owned_pair())
+        self.assert_refused(self.teardown(monkeypatch, cloud, "--run-id", "ghost"), cloud, capsys, "unknown_run_id")
+
+    def test_duplicate_reservations_for_one_id_are_ambiguous(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        reserve_in(pricing, "r-a")
+        cloud = OwnedCloud(resources=owned_pair())
+        self.assert_refused(self.teardown(monkeypatch, cloud, "--run-id", "r-a"), cloud, capsys, "ambiguous_run_id")
+
+    def test_prefix_with_run_id_is_refused(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        cloud = OwnedCloud(resources=owned_pair())
+        monkeypatch.setattr(iac, "run_gcloud", cloud)
+        code = iac.main(["teardown", "--project", "proj-a", "--zone", ZONE, "--prefix", "exp1", "--yes", "--run-id", "r-a"])
+        self.assert_refused(code, cloud, capsys, "bad_args")
+
+    def test_dry_run_validates_run_id_without_cloud_calls(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        cloud = OwnedCloud()
+        self.assert_refused(self.teardown(monkeypatch, cloud, "--run-id", "r-a", "--dry-run", name="wrong-qr"), cloud, capsys, "run_mismatch")
+        assert self.teardown(monkeypatch, cloud, "--run-id", "r-a", "--dry-run", project="") is not None
+        capsys.readouterr()
+        monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
+        assert self.teardown(monkeypatch, cloud, "--run-id", "r-a", "--dry-run", "--node-id", "exp1") == iac.EXIT_OK
+        assert cloud.calls == []
+
+    def test_without_run_id_teardown_keeps_name_based_settlement(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        cloud = OwnedCloud(resources=owned_pair())
+        assert self.teardown(monkeypatch, cloud) == iac.EXIT_OK
+        assert [r["run_id"] for r in rows_of("settled")] == ["r-a"]
+
+    def test_legacy_reservation_without_project_still_binds_on_names_and_zone(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-legacy")  # no project recorded
+        assert "project" not in rows_of("reserved")[0] or rows_of("reserved")[0]["project"] is None
+        cloud = OwnedCloud(resources=owned_pair())
+        assert self.teardown(monkeypatch, cloud, "--run-id", "r-legacy", project="anything") == iac.EXIT_OK
+        reserve_run(pricing, "r-legacy2")
+        self.assert_refused(self.teardown(monkeypatch, cloud, "--run-id", "r-legacy2", zone="us-east1-d"), OwnedCloud(), capsys, "run_mismatch")
+
+    def test_concurrent_settlement_after_bind_does_not_double_settle(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+
+        class Racing(OwnedCloud):
+            def __call__(self, args, timeout=300):
+                res = super().__call__(args, timeout)
+                if "delete" in args and "queued-resources" in args:
+                    iac.ledger_settle("exp1", "watchdog_deleted", run_id="r-a", now=NOW + dt.timedelta(minutes=1))
+                return res
+
+        cloud = Racing(resources=owned_pair())
+        assert self.teardown(monkeypatch, cloud, "--run-id", "r-a") == iac.EXIT_OK
+        settled = rows_of("settled", "r-a")
+        assert len(settled) == 1 and settled[0]["reason"] == "watchdog_deleted"
+
+    # --- poll ---
+
+    def poll(self, monkeypatch, cloud, *extra, name="exp1-qr", zone=ZONE, project="proj-a"):
+        monkeypatch.setattr(iac, "run_gcloud", cloud)
+        return iac.main(["poll", "--project", project, "--zone", zone, "--name", name, "--timeout-min", "1", "--interval-s", "0", "--json"] + list(extra))
+
+    @pytest.mark.parametrize("kw", [dict(name="other-qr"), dict(zone="us-east1-d"), dict(project="proj-b")])
+    def test_poll_mismatch_refuses_before_any_cloud_call(self, pricing, monkeypatch, capsys, kw):
+        reserve_in(pricing, "r-a")
+        cloud = OwnedCloud(resources=owned_pair())
+        self.assert_refused(self.poll(monkeypatch, cloud, "--run-id", "r-a", **kw), cloud, capsys, "run_mismatch")
+        assert rows_of("ready") == []
+
+    def test_poll_settled_or_unknown_run_id_refuses_before_any_cloud_call(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        iac.ledger_settle("exp1", "teardown", run_id="r-a", now=NOW)
+        cloud = OwnedCloud(resources=owned_pair())
+        self.assert_refused(self.poll(monkeypatch, cloud, "--run-id", "r-a"), cloud, capsys, "run_settled")
+        self.assert_refused(self.poll(monkeypatch, cloud, "--run-id", "ghost"), cloud, capsys, "unknown_run_id")
+
+    def test_poll_matching_identity_records_readiness_once(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        reserve_in(pricing, "r-b")  # same names, newer: an explicit id must still pick r-a
+        cloud = OwnedCloud(resources=owned_pair())
+        assert self.poll(monkeypatch, cloud, "--run-id", "r-a") == iac.EXIT_OK
+        assert self.poll(monkeypatch, cloud, "--run-id", "r-a", "--vm", name="exp1") == iac.EXIT_OK  # node name binds too
+        assert [r["run_id"] for r in rows_of("ready")] == ["r-a"]
+
+    def test_poll_racing_settlement_never_records_ready_after_settle(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+
+        class Racing(OwnedCloud):
+            def __call__(self, args, timeout=300):
+                res = super().__call__(args, timeout)
+                if "describe" in args:
+                    iac.ledger_settle("exp1", "watchdog_deleted", run_id="r-a", now=NOW + dt.timedelta(minutes=1))
+                return res
+
+        assert self.poll(monkeypatch, Racing(resources=owned_pair()), "--run-id", "r-a") == iac.EXIT_OK
+        assert json.loads(capsys.readouterr().out)["ledger_recorded"] is False
+        assert rows_of("ready") == [] and len(rows_of("settled", "r-a")) == 1
+
+    def test_poll_without_run_id_keeps_name_based_lookup(self, pricing, monkeypatch, capsys):
+        reserve_in(pricing, "r-a")
+        assert self.poll(monkeypatch, OwnedCloud(resources=owned_pair())) == iac.EXIT_OK
+        assert [r["run_id"] for r in rows_of("ready")] == ["r-a"]
 
 
 class TestLedgerLocking:
