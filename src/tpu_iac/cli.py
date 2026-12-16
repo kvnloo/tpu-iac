@@ -1302,6 +1302,28 @@ def diagnose_residual_qr(qr: Dict[str, Any], paired: Optional[str], vm_inventory
     return entry
 
 
+def parse_inventory_list(text: Optional[str]) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """Strictly parse a ``gcloud ... list --format=json`` payload; fails closed.
+
+    Returns ``(items, "")`` only for a JSON list whose entries are all objects with a non-empty string ``name`` (an empty
+    ``[]`` is the one valid empty inventory). Anything else returns ``(None, reason)`` so the caller records an error and the
+    zone stays ``unknown``: blank output, ``{}``, ``null``, ``[{}]``, non-object or nameless entries, malformed JSON.
+    Absence may only be inferred from a successful, well-formed list.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None, "empty list output"
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, "unparseable list output"
+    if not isinstance(data, list):
+        return None, "unexpected list output shape"
+    for item in data:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+            return None, "unexpected list output shape"
+    return data, ""
+
+
 def audit_live(
     project: str,
     pricing: Dict[str, Any],
@@ -1326,10 +1348,9 @@ def audit_live(
             if proc.rc != 0:
                 errors["%s:%s" % (zone, kind)] = proc.err.strip()[:200]
                 continue
-            try:
-                items = json.loads(proc.out or "[]")
-            except ValueError:
-                errors["%s:%s" % (zone, kind)] = "unparseable list output"
+            items, bad = parse_inventory_list(proc.out)
+            if items is None:
+                errors["%s:%s" % (zone, kind)] = bad
                 continue
             if kind == "vm":
                 vm_inventory[zone] = {str(i.get("name", "")).rsplit("/", 1)[-1]: i.get("state") for i in items if isinstance(i, dict)}

@@ -2096,6 +2096,45 @@ class TestAuditLive:
         assert [r["paired_vm_status"] for r in report["residual_qrs"]] == ["unknown"]
         assert report["errors"]["us-south1-a:vm"] == "unparseable list output"
 
+    # A VM list that "succeeded" (rc 0) but is blank / not a list / has non-object or nameless entries is NOT a valid
+    # inventory: it must never confirm absence and never raise. Only a well-formed list (incl. a real `[]`) may.
+    BAD_VM_OUTPUTS = [("blank", ""), ("whitespace", "  \n"), ("empty-object", "{}"), ("null", "null"),
+                      ("list-of-empty-object", "[{}]"), ("string-entry", '["x"]'), ("int-entry", "[123]"),
+                      ("nameless-entry", '[{"state": "READY"}]'), ("blank-name", '[{"name": ""}]'),
+                      ("mixed-entries", json.dumps([{"name": "a"}, "x"])), ("scalar", "7"), ("malformed", "[{")]
+
+    @pytest.mark.parametrize("label,vm_out", BAD_VM_OUTPUTS, ids=[b[0] for b in BAD_VM_OUTPUTS])
+    def test_residual_invalid_vm_inventory_is_unknown_never_absent(self, pricing, label, vm_out):
+        report = self.residual(pricing, [self.rqr("x-qr", "SUSPENDED", node_id="x")], vm_out=vm_out)
+        assert [r["paired_vm_status"] for r in report["residual_qrs"]] == ["unknown"]
+        assert "NOT confirmed" in report["residual_qrs"][0]["diagnosis"]
+        assert "us-south1-a:vm" in report["errors"] and report["errors"]["us-south1-a:vm"]
+        assert report["nodes"] == []
+
+    @pytest.mark.parametrize("label,qr_out", BAD_VM_OUTPUTS, ids=[b[0] for b in BAD_VM_OUTPUTS])
+    def test_invalid_qr_list_is_reported_not_raised(self, pricing, label, qr_out):
+        def gc(args, timeout=300):
+            return iac.Proc(0, qr_out if "queued-resources" in args else "[]", "")
+
+        report = iac.audit_live("p", pricing, ["us-south1-a"], gc)
+        assert "us-south1-a:qr" in report["errors"] and report["queued_resources"] == [] and report["residual_qrs"] == []
+
+    def test_residual_valid_empty_vm_list_still_confirms_absence(self, pricing):
+        report = self.residual(pricing, [self.rqr("x-qr", "SUSPENDED", node_id="x")], vm_out="[]")
+        assert [r["paired_vm_status"] for r in report["residual_qrs"]] == ["absent_confirmed"]
+        assert report["errors"] == {}
+
+    def test_residual_invalid_inventory_in_one_zone_does_not_taint_another(self, pricing):
+        def gc(args, timeout=300):
+            zone = [a for a in args if a.startswith("--zone=")][0]
+            if "tpu-vm" in args:
+                return iac.Proc(0, "[]" if zone == "--zone=us-south1-a" else "{}", "")
+            return iac.Proc(0, json.dumps([self.rqr("z-qr", "SUSPENDED", node_id="z")]), "")
+
+        report = iac.audit_live("p", pricing, ["us-south1-a", "us-east1-d"], gc)
+        assert [(r["zone"], r["paired_vm_status"]) for r in report["residual_qrs"]] == [
+            ("us-south1-a", "absent_confirmed"), ("us-east1-d", "unknown")]
+
     def test_residual_inventory_is_per_zone(self, pricing):
         def gc(args, timeout=300):
             zone = [a for a in args if a.startswith("--zone=")][0]
