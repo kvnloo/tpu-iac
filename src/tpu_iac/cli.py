@@ -1267,15 +1267,78 @@ def execute_launch(
                                "ownership": outcome["teardown"]["ownership"]})
 
 
+# Terminal QR states that keep a reservation record behind after the hardware is gone. WAITING_FOR_RESOURCES, ACCEPTED,
+# PROVISIONING and ACTIVE are normal lifecycle states and are never residue.
+QR_RESIDUAL_STATES = ("SUSPENDED", "PREEMPTED")
+
+
+def paired_vm_name(qr_name: str, first_spec: Dict[str, Any]) -> Optional[str]:
+    """The VM a QR was created for: the spec's nodeId, else this tool's `<node>-qr` naming. None when it cannot be told."""
+    node_id = first_spec.get("nodeId") if isinstance(first_spec, dict) else None
+    if isinstance(node_id, str) and node_id:
+        return node_id
+    if qr_name.endswith("-qr") and len(qr_name) > 3:
+        return qr_name[:-3]
+    return None
+
+
+def diagnose_residual_qr(qr: Dict[str, Any], paired: Optional[str], vm_inventory: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Read-only. ``vm_inventory`` is the zone's VM name->state map, or None when that VM list failed (never absence)."""
+    entry = {"name": qr["name"], "zone": qr["zone"], "state": qr["state"], "paired_vm": paired, "paired_vm_state": None}
+    if vm_inventory is None:
+        entry["paired_vm_status"] = "unknown"
+        entry["diagnosis"] = "VM inventory for this zone failed, so absence of the paired VM is NOT confirmed"
+    elif paired is None:
+        entry["paired_vm_status"] = "unknown"
+        entry["diagnosis"] = "paired VM name cannot be derived (no nodeId, name does not end in -qr)"
+    elif paired in vm_inventory:
+        entry["paired_vm_status"] = "present"
+        entry["paired_vm_state"] = vm_inventory[paired]
+        entry["diagnosis"] = "paired VM still exists; the VM is the billing resource, review it before touching the QR"
+    else:
+        entry["paired_vm_status"] = "absent_confirmed"
+        entry["diagnosis"] = "VM list succeeded and the paired VM is absent: residual QR record with no hardware"
+    entry["action"] = "review only; audit-live never deletes (use `teardown` after a human decision)"
+    return entry
+
+
+def parse_inventory_list(text: Optional[str]) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """Strictly parse a ``gcloud ... list --format=json`` payload; fails closed.
+
+    Returns ``(items, "")`` only for a JSON list whose entries are all objects with a non-empty string ``name`` (an empty
+    ``[]`` is the one valid empty inventory). Anything else returns ``(None, reason)`` so the caller records an error and the
+    zone stays ``unknown``: blank output, ``{}``, ``null``, ``[{}]``, non-object or nameless entries, malformed JSON.
+    Absence may only be inferred from a successful, well-formed list.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None, "empty list output"
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, "unparseable list output"
+    if not isinstance(data, list):
+        return None, "unexpected list output shape"
+    for item in data:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+            return None, "unexpected list output shape"
+    return data, ""
+
+
 def audit_live(
     project: str,
     pricing: Dict[str, Any],
     zones: Sequence[str],
     gcloud: Optional[Callable[..., Proc]] = None,
 ) -> Dict[str, Any]:
-    """Read-only scan: only `list` calls. Reports VMs/QRs, live vs optimal $/hr, and policy violations."""
+    """Read-only scan: only `list` calls. Reports VMs/QRs, live vs optimal $/hr, and policy violations.
+
+    ``residual_qrs`` is a diagnostic, not a violation: SUSPENDED/PREEMPTED QRs classified by their paired VM as
+    ``absent_confirmed`` (VM list succeeded, node absent), ``present`` or ``unknown`` (a failed VM list is never absence).
+    """
     gcloud = gcloud or run_gcloud
     nodes, qrs, violations, errors, unknown = [], [], [], {}, []
+    vm_inventory: Dict[str, Dict[str, Any]] = {}  # zone -> {vm name: state}, only for zones whose VM list succeeded
+    qr_pairs: List[Any] = []
     live_hr = Decimal(0)
     optimal_hr = Decimal(0)
     for zone in zones:
@@ -1285,11 +1348,12 @@ def audit_live(
             if proc.rc != 0:
                 errors["%s:%s" % (zone, kind)] = proc.err.strip()[:200]
                 continue
-            try:
-                items = json.loads(proc.out or "[]")
-            except ValueError:
-                errors["%s:%s" % (zone, kind)] = "unparseable list output"
+            items, bad = parse_inventory_list(proc.out)
+            if items is None:
+                errors["%s:%s" % (zone, kind)] = bad
                 continue
+            if kind == "vm":
+                vm_inventory[zone] = {str(i.get("name", "")).rsplit("/", 1)[-1]: i.get("state") for i in items if isinstance(i, dict)}
             for item in items:
                 if kind == "qr":
                     specs = (item.get("tpu") or {}).get("nodeSpec")
@@ -1313,6 +1377,8 @@ def audit_live(
                     entry["trap"] = bool(rec and rec.get("status") != "ok")
                     entry["live_usd_hr"] = 0.0  # queued/waiting resources are not billing; excluded from live totals
                     qrs.append(entry)
+                    if entry["state"] in QR_RESIDUAL_STATES:
+                        qr_pairs.append((entry, paired_vm_name(entry["name"], first)))
                     if not spec_node or rec is None:
                         unknown.append({"kind": "unreadable_qr", "name": entry["name"], "zone": zone,
                                         "reason": "no readable node spec" if not spec_node else "unknown accelerator type or region price"})
@@ -1347,7 +1413,9 @@ def audit_live(
                                   ("missing_ttl_label", not entry["ttl_min_label"]), ("not_spot", not entry["spot"])):
                     if bad:
                         violations.append({"kind": code, "name": entry["name"], "zone": zone})
+    residual_qrs = [diagnose_residual_qr(q, paired, vm_inventory.get(q["zone"])) for q, paired in qr_pairs]
     return {"nodes": nodes, "queued_resources": qrs, "violations": violations, "errors": errors, "unknown": unknown,
+            "residual_qrs": residual_qrs,
             "totals": {"live_usd_hr": money(live_hr), "optimal_usd_hr": money(optimal_hr), "excess_usd_hr": money(live_hr - optimal_hr)}}
 
 
@@ -1597,7 +1665,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
     emit(args, report, lambda r: "\n".join(
         ["%d VMs, %d QRs, live $%.4f/hr vs optimal $%.4f/hr" % (len(r["nodes"]), len(r["queued_resources"]), r["totals"]["live_usd_hr"], r["totals"]["optimal_usd_hr"])]
         + ["  %s %s %s %s $%.4f/hr" % (n["name"], n["zone"], n["state"], n["accelerator_type"], n["live_usd_hr"]) for n in r["nodes"]]
-        + ["  VIOLATION %s: %s (%s)" % (v["kind"], v["name"], v["zone"]) for v in r["violations"]]))
+        + ["  VIOLATION %s: %s (%s)" % (v["kind"], v["name"], v["zone"]) for v in r["violations"]]
+        + ["  RESIDUE %s: %s (%s) state=%s paired_vm=%s" % (q["paired_vm_status"], q["name"], q["zone"], q["state"], q["paired_vm"]) for q in r["residual_qrs"]]))
     return EXIT_CEILING if (args.fail_on_violation and report["violations"]) else EXIT_OK
 
 
