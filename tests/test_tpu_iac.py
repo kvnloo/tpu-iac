@@ -1975,6 +1975,51 @@ class TestAuditLive:
         out = run_cli("audit-live")
         assert out.returncode == iac.EXIT_REFUSED
 
+    def test_default_audit_zones_include_us_central1_b(self, pricing):
+        zones = pricing["audit_zones"]
+        assert "us-central1-b" in zones
+        assert len(zones) == len(set(zones))
+        assert zones[0] == "us-central1-b"
+
+    def test_audit_zone_addition_leaves_placement_untouched(self, pricing):
+        # audit coverage only: the global placement ladder must not gain us-central1-b
+        assert "us-central1-b" not in pricing["zones"]
+        assert [e["zone"] for e in iac.build_ladder(pricing, "v6e-8")] == ["us-south1-a", "us-east1-d", "us-central1-a", "us-west1-c"]
+
+    def test_default_audit_detects_us_central1_b_resources_list_only(self, pricing, monkeypatch, capsys):
+        seen = []
+        base = "projects/p/locations/us-central1-b/"
+
+        def node(name, state):
+            return {"name": base + "nodes/" + name, "state": state, "acceleratorType": "v6e-1",
+                    "schedulingConfig": {"spot": True}, "labels": {"ttl-min": "30"}, "networkEndpoints": []}
+
+        def queued(name, state):
+            return dict(self.qr(state=state, acc="v6e-1"), name=base + "queuedResources/" + name)
+
+        def fake(args, timeout=300):
+            seen.append(list(args))
+            if "--zone=us-central1-b" not in args:
+                return iac.Proc(0, "[]", "")
+            if "tpu-vm" in args:
+                return iac.Proc(0, json.dumps([node("creating", "CREATING"), node("ready", "READY")]), "")
+            return iac.Proc(0, json.dumps([queued("waiting", "WAITING_FOR_RESOURCES"), queued("suspended", "SUSPENDED")]), "")
+
+        monkeypatch.setattr(iac, "run_gcloud", fake)
+        assert iac.main(["audit-live", "--project", "p", "--json"]) == iac.EXIT_OK
+        report = json.loads(capsys.readouterr().out)
+        assert sorted((n["name"], n["zone"], n["state"]) for n in report["nodes"]) == [
+            ("creating", "us-central1-b", "CREATING"), ("ready", "us-central1-b", "READY")]
+        assert sorted((q["name"], q["zone"], q["state"]) for q in report["queued_resources"]) == [
+            ("suspended", "us-central1-b", "SUSPENDED"), ("waiting", "us-central1-b", "WAITING_FOR_RESOURCES")]
+        assert report["violations"] == [] and report["errors"] == {} and report["unknown"] == []
+        assert report["totals"]["live_usd_hr"] > 0
+        # list-only: exactly one VM list and one QR list per default audit zone, no double counting
+        assert len(seen) == 2 * len(pricing["audit_zones"])
+        assert all("list" in a for a in seen)
+        assert not any(w in a for a in seen for w in ("delete", "create", "stop", "start", "update"))
+        assert sum(1 for a in seen if "--zone=us-central1-b" in a) == 2
+
 
 class TestShellLib:
     def sh(self, body, env=None):
