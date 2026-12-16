@@ -693,11 +693,12 @@ export TPU_IAC_TYPE=@@TYPE@@
 export TPU_IAC_LOCAL_XLA_CACHE=/var/tmp/xla-cache-local
 tpu_iac_log() { echo "[tpu-iac $(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
 tpu_iac_sync_up() {
+  [ -n "${JAX_COMPILATION_CACHE_DIR:-}" ] && [ -d "$TPU_IAC_LOCAL_XLA_CACHE" ] || return 0
   gcloud storage rsync -r "$TPU_IAC_LOCAL_XLA_CACHE" "$JAX_COMPILATION_CACHE_DIR" >/dev/null 2>&1 || true
 }
 tpu_iac_self_delete() {
   tpu_iac_log "self-delete"
-  tpu_iac_sync_up
+  tpu_iac_sync_up || true
   if [ -n "$TPU_IAC_QR" ]; then
     gcloud compute tpus queued-resources delete "$TPU_IAC_QR" --project="$TPU_IAC_PROJECT" --zone="$TPU_IAC_ZONE" --force --quiet || true
   fi
@@ -722,8 +723,17 @@ tpu_iac_self_delete
 '''
 
 
+def normalize_bucket(bucket: str) -> str:
+    """Strip one optional leading gs:// and trailing slashes so callers can pass either form."""
+    b = (bucket or "").strip()
+    if b.startswith("gs://"):
+        b = b[len("gs://"):]
+    return b.rstrip("/")
+
+
 def build_startup_script(spec: Spec, ttl_min: int, project: str, bucket: str) -> str:
     exp = spec.exp or spec.name
+    bucket = normalize_bucket(bucket)
     setup = "bash -c %s || { tpu_iac_log 'setup failed'; tpu_iac_self_delete; exit 1; }" % shlex.quote(spec.setup_cmd) if spec.setup_cmd else ":"
     if spec.jax_version == "auto":
         jaxver = "TPU_IAC_JAX_VER=\"$(python3 -c 'import sys, jax; sys.stdout.write(jax.__version__)' 2>/dev/null || echo unknown)\"; export TPU_IAC_JAX_VER"
@@ -747,7 +757,7 @@ def label_string(spec: Spec, ttl_min: int) -> str:
 
 def build_plan(spec: Spec, pricing: Dict[str, Any], now: dt.datetime, expiry: Optional[dt.datetime], quote: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
     project = spec.project or ("<GCP_PROJECT_ID>" if dry_run else "")
-    bucket = spec.bucket or ("<GCS_BUCKET>" if dry_run else "")
+    bucket = normalize_bucket(spec.bucket or "") or ("<GCS_BUCKET>" if dry_run else "")
     if not project or not bucket:
         raise Refusal("GCP_PROJECT_ID and GCS_BUCKET (or --project/--bucket) are required for a real launch", "env_missing")
     if not NAME_RE.match(spec.name or ""):
@@ -932,7 +942,7 @@ def audit_live(
 ) -> Dict[str, Any]:
     """Read-only scan: only `list` calls. Reports VMs/QRs, live vs optimal $/hr, and policy violations."""
     gcloud = gcloud or run_gcloud
-    nodes, qrs, violations, errors = [], [], [], {}
+    nodes, qrs, violations, errors, unknown = [], [], [], {}, []
     live_hr = Decimal(0)
     optimal_hr = Decimal(0)
     for zone in zones:
@@ -949,11 +959,35 @@ def audit_live(
                 continue
             for item in items:
                 if kind == "qr":
-                    spec_node = ((item.get("tpu") or {}).get("nodeSpec") or [{}])[0].get("node", {})
+                    specs = (item.get("tpu") or {}).get("nodeSpec")
+                    first = specs[0] if isinstance(specs, list) and specs and isinstance(specs[0], dict) else {}
+                    spec_node = first.get("node") if isinstance(first.get("node"), dict) else {}
+                    sched = spec_node.get("schedulingConfig") or {}
+                    net = spec_node.get("networkConfig") or {}
+                    labels = spec_node.get("labels") or item.get("labels") or {}
                     entry = {"name": str(item.get("name", "")).rsplit("/", 1)[-1], "zone": zone,
                              "state": (item.get("state") or {}).get("state"), "accelerator_type": spec_node.get("acceleratorType"),
-                             "spot": "spot" in item, "labels": spec_node.get("labels") or item.get("labels") or {}}
+                             "spot": bool("spot" in item or "bestEffort" in item or sched.get("spot") or sched.get("preemptible")),
+                             "labels": labels,
+                             "ext_ip": bool(net.get("enableExternalIps"))}
+                    entry["ttl_min_label"] = labels.get("ttl-min") if isinstance(labels, dict) else None
+                    rec = None
+                    try:
+                        family, _, _ = parse_type(pricing, entry["accelerator_type"] or "")
+                        rec = pricing["rates"][family].get(region)
+                    except Refusal:
+                        pass
+                    entry["trap"] = bool(rec and rec.get("status") != "ok")
+                    entry["live_usd_hr"] = 0.0  # queued/waiting resources are not billing; excluded from live totals
                     qrs.append(entry)
+                    if not spec_node or rec is None:
+                        unknown.append({"kind": "unreadable_qr", "name": entry["name"], "zone": zone,
+                                        "reason": "no readable node spec" if not spec_node else "unknown accelerator type or region price"})
+                    for code, bad in (("trap_region", entry["trap"]), ("ext_ip", entry["ext_ip"]),
+                                      ("missing_ttl_label", bool(spec_node) and not entry["ttl_min_label"]),
+                                      ("not_spot", bool(spec_node) and not entry["spot"])):
+                        if bad:
+                            violations.append({"kind": code, "name": entry["name"], "zone": zone, "resource": "queued_resource"})
                     continue
                 endpoints = item.get("networkEndpoints") or []
                 sched = item.get("schedulingConfig") or {}
@@ -980,7 +1014,7 @@ def audit_live(
                                   ("missing_ttl_label", not entry["ttl_min_label"]), ("not_spot", not entry["spot"])):
                     if bad:
                         violations.append({"kind": code, "name": entry["name"], "zone": zone})
-    return {"nodes": nodes, "queued_resources": qrs, "violations": violations, "errors": errors,
+    return {"nodes": nodes, "queued_resources": qrs, "violations": violations, "errors": errors, "unknown": unknown,
             "totals": {"live_usd_hr": money(live_hr), "optimal_usd_hr": money(optimal_hr), "excess_usd_hr": money(live_hr - optimal_hr)}}
 
 
