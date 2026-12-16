@@ -805,6 +805,7 @@ class TestLaunchExecution:
         assert out["teardown"]["confirmed_gone"] is True
         rows = iac.ledger_read()
         assert rows[-1]["event"] == "settled" and rows[-1]["actual_est_usd"] == 0.0
+        assert rows[-1]["usage"] == "confirmed_zero" and rows[-1]["run_id"] == out["run_id"]
 
     def test_exception_triggers_teardown(self, pricing):
         spec, quote, plan = self.setup_plan(pricing)
@@ -838,19 +839,494 @@ class TestLaunchExecution:
         clock, sleep = self.clock()
         gc = FakeGcloud([(has("create"), iac.Proc(0, "", "")), (has("describe"), iac.Proc(1, "", "UNAUTHENTICATED"))])
         out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, sleep, clock, wait=False)
-        assert out["ok"] is True
+        assert out["state"] == "SUBMITTED" and out["ready"] is False
         gc2 = FakeGcloud([(has("create"), iac.Proc(1, "", "x")), (has("describe"), iac.Proc(1, "", "UNAUTHENTICATED"))])
         spec2, quote2, plan2 = self.setup_plan(pricing, name="exp2")
         out2 = iac.execute_launch(plan2, spec2, quote2, gc2, lambda a, l: 1, sleep, clock)
         assert out2["teardown"]["confirmed_gone"] is False
 
-    def test_no_wait_returns_created(self, pricing):
+    def test_no_wait_is_submission_only(self, pricing):
         spec, quote, plan = self.setup_plan(pricing)
         clock, sleep = self.clock()
         gc = FakeGcloud()
         out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 7, sleep, clock, wait=False)
-        assert out["state"] == "CREATED" and out["ok"] is True
+        assert out["state"] == "SUBMITTED" and out["state"] != "CREATED"
+        assert out["ready"] is False and out["ok"] is False and out["submitted"] is True
+        assert out["status"] == "submission_only"
         assert len(gc.calls) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Tick 2 A1: asynchronous launch receipts and spend accounting (offline: fake clock + fake gcloud lifecycle)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class FakeClock:
+    """One shared fake clock: time.time() for the watchdog, sleep() advances it, utcnow() follows it."""
+
+    def __init__(self, start=1000.0):
+        self.start = start
+        self.t = start
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += max(seconds, 0.001)
+
+    def utcnow(self):
+        return NOW + dt.timedelta(seconds=self.t - self.start)
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    clk = FakeClock()
+    monkeypatch.setattr(iac, "utcnow", clk.utcnow)
+    return clk
+
+
+class LifecycleGcloud:
+    """Fake Cloud TPU control plane. TIMELINE is [(t, qr_state_or_None)]; None means NOT_FOUND. delete is final."""
+
+    def __init__(self, clock, timeline, describe_error=None):
+        self.clock = clock
+        self.timeline = sorted(timeline, key=lambda item: item[0])
+        self.describe_error = describe_error
+        self.deleted = False
+        self.calls = []
+
+    def state(self):
+        if self.deleted:
+            return None
+        current = None
+        for at, state in self.timeline:
+            if self.clock() - self.clock.start >= at:
+                current = state
+        return current
+
+    def __call__(self, args, timeout=300):
+        self.calls.append(list(args))
+        if "create" in args:
+            return iac.Proc(0, "", "")
+        if "delete" in args:
+            if self.describe_error is None:
+                self.deleted = True
+            return iac.Proc(0, "", "")
+        if self.describe_error:
+            return iac.Proc(1, "", self.describe_error)
+        state = self.state()
+        if state is None:
+            return iac.Proc(1, "", "NOT_FOUND: resource was not found")
+        if "queued-resources" in args:
+            return iac.Proc(0, state, "")
+        return iac.Proc(0, "READY", "") if state == "ACTIVE" else iac.Proc(1, "", "NOT_FOUND: node was not found")
+
+
+def reserve_run(pricing, run_id, name="exp1", qr=None, ttl=60, now=NOW):
+    quote = iac.price_quote(pricing, "v6e-8", "us-south1-a", ttl)
+    iac.ledger_reserve(quote, {"run_id": run_id, "node": name, "qr": qr if qr is not None else name + "-qr"}, now=now)
+    return quote
+
+
+def rows_of(event, run_id=None):
+    return [r for r in iac.ledger_read() if r["event"] == event and (run_id is None or r["run_id"] == run_id)]
+
+
+def expected_usd(settled, quote_row):
+    compute = Decimal(str(quote_row["rate_usd_per_chip_hr"])) * int(quote_row["chips"]) * Decimal(str(settled["billed_s"])) / Decimal(3600)
+    transfer = Decimal(str(quote_row["transfer_usd"])) if settled["reached_ready"] else Decimal(0)
+    return float(compute + transfer)
+
+
+class TestAsyncReceipts:
+    def setup_plan(self, pricing, **kw):
+        return TestLaunchExecution().setup_plan(pricing, **kw)
+
+    def test_no_wait_leaves_reservation_open_without_ready(self, pricing, fake_clock):
+        spec, quote, plan = self.setup_plan(pricing)
+        gc = LifecycleGcloud(fake_clock, [(0, "WAITING_FOR_RESOURCES")])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 99, fake_clock.sleep, fake_clock, wait=False)
+        assert (out["state"], out["ready"], out["ok"], out["submitted"]) == ("SUBMITTED", False, False, True)
+        assert out["watchdog_pid"] == 99 and "NOT confirmed" in out["note"]
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved"]
+        assert [r["run_id"] for r in iac.open_reservations(iac.ledger_read())] == [out["run_id"]]
+        assert not any("delete" in c for c in gc.calls)
+
+    def test_wait_success_reports_ready(self, pricing, fake_clock):
+        spec, quote, plan = self.setup_plan(pricing)
+        gc = LifecycleGcloud(fake_clock, [(0, "ACTIVE")])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, fake_clock.sleep, fake_clock)
+        assert (out["ok"], out["ready"], out["state"]) == (True, True, "ACTIVE")
+        assert rows_of("ready", out["run_id"])[0]["source"] == "launch"
+
+    def test_no_wait_cli_exits_zero_but_says_submitted(self, monkeypatch, capsys):
+        canned = {"run_id": "r1", "name": "x1", "qr": "x1-qr", "state": "SUBMITTED", "ok": False, "ready": False,
+                  "submitted": True, "status": "submission_only"}
+        monkeypatch.setattr(iac, "execute_launch", lambda *a, **k: dict(canned))
+        code = iac.main(["launch", "--no-wait", "--name", "x1", "--type", "v6e-8", "--ttl-min", "10", "--zone", "us-south1-a",
+                         "--project", "p", "--bucket", "b"])
+        out = capsys.readouterr().out
+        assert code == iac.EXIT_OK
+        assert "SUBMITTED (not ready)" in out and "launch ok" not in out
+
+    def test_immediate_async_capacity_rejection_after_submitted(self, pricing, fake_clock):
+        spec, quote, plan = self.setup_plan(pricing)
+        gc = LifecycleGcloud(fake_clock, [(0, "FAILED")])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, fake_clock.sleep, fake_clock, wait=False)
+        assert out["state"] == "SUBMITTED"
+        res = rows_of("reserved")[0]
+        iac.run_watchdog("p", "z", plan["qr"], plan["node"], out["run_id"], fake_clock() + 300,
+                         poll_s=100, retry_s=10, max_attempts=3, gcloud=gc, sleep=fake_clock.sleep, clock=fake_clock)
+        settled = rows_of("settled", out["run_id"])
+        assert len(settled) == 1 and settled[0]["reason"] == "watchdog_deleted"
+        assert settled[0]["actual_est_usd"] == 0.0 and settled[0]["reached_ready"] is False
+        # execution was never observed, which is NOT the same as proven zero
+        assert settled[0]["usage"] == "unobserved"
+        assert rows_of("ready") == [] and res["run_id"] == out["run_id"]
+
+    def test_async_rejection_then_gone_early_is_unobserved_not_confirmed_zero(self, pricing, fake_clock):
+        reserve_run(pricing, "r-exp1")
+        gc = LifecycleGcloud(fake_clock, [(0, None)])
+        out = iac.run_watchdog("p", "z", "exp1-qr", "exp1", "r-exp1", fake_clock() + 6000, poll_s=100, retry_s=10, gcloud=gc,
+                               sleep=fake_clock.sleep, clock=fake_clock)
+        assert out["result"] == "gone_early"
+        settled = rows_of("settled", "r-exp1")[0]
+        assert settled["usage"] == "unobserved" and settled["actual_est_usd"] == 0.0
+
+    def test_submitted_active_gone_accounts_spend_via_watchdog(self, pricing, fake_clock):
+        spec, quote, plan = self.setup_plan(pricing)
+        t0 = fake_clock()
+        gc = LifecycleGcloud(fake_clock, [(0, "WAITING_FOR_RESOURCES"), (250, "ACTIVE"), (1250, None)])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, fake_clock.sleep, fake_clock, wait=False)
+        assert out["state"] == "SUBMITTED" and out["ready"] is False
+        res = rows_of("reserved")[0]
+        result = iac.run_watchdog("p", "z", plan["qr"], plan["node"], out["run_id"], t0 + 6000,
+                                  poll_s=100, retry_s=10, gcloud=gc, sleep=fake_clock.sleep, clock=fake_clock)
+        assert result["result"] == "gone_early" and result["ready_observed"] == "ACTIVE"
+        ready = rows_of("ready", out["run_id"])
+        assert len(ready) == 1 and ready[0]["source"] == "watchdog" and ready[0]["observed_state"] == "ACTIVE"
+        settled = rows_of("settled", out["run_id"])
+        assert len(settled) == 1
+        s = settled[0]
+        assert s["usage"] == "observed" and s["reached_ready"] is True
+        assert 800 <= s["billed_s"] <= 1100
+        assert s["actual_est_usd"] > 0
+        assert s["actual_est_usd"] == pytest.approx(expected_usd(s, res), rel=1e-6)
+
+    def test_final_look_before_deadline_delete_records_late_ready(self, pricing, fake_clock):
+        reserve_run(pricing, "r-exp1")
+        t0 = fake_clock()
+        # becomes ACTIVE after the last in-loop poll (t0+800) but before the deadline delete (t0+1000)
+        gc = LifecycleGcloud(fake_clock, [(0, "WAITING_FOR_RESOURCES"), (900, "ACTIVE")])
+        out = iac.run_watchdog("p", "z", "exp1-qr", "exp1", "r-exp1", t0 + 1000, poll_s=400, retry_s=10, gcloud=gc,
+                               sleep=fake_clock.sleep, clock=fake_clock)
+        assert out["result"] == "deleted" and out["ready_observed"] == "ACTIVE"
+        settled = rows_of("settled", "r-exp1")[0]
+        assert settled["actual_est_usd"] > 0 and settled["billed_s"] >= iac.MIN_BILLED_S and settled["usage"] == "observed"
+
+    def test_watchdog_does_not_hammer_ledger_after_ready(self, pricing, fake_clock):
+        reserve_run(pricing, "r-exp1")
+        gc = LifecycleGcloud(fake_clock, [(0, "ACTIVE")])
+        calls = []
+        iac.watchdog("p", "z", "exp1-qr", "exp1", fake_clock() + 1000, poll_s=100, retry_s=10, max_attempts=2, gcloud=gc,
+                     sleep=fake_clock.sleep, clock=fake_clock, on_ready=calls.append)
+        assert calls == ["ACTIVE"]
+
+    def test_two_not_found_rule_kept_in_run_watchdog(self, pricing, fake_clock):
+        reserve_run(pricing, "r-exp1")
+        t0 = fake_clock()
+        # exactly one NOT_FOUND reading between live readings must not stop the watchdog early
+        gc = LifecycleGcloud(fake_clock, [(0, "WAITING_FOR_RESOURCES"), (100, None), (150, "WAITING_FOR_RESOURCES")])
+        out = iac.run_watchdog("p", "z", "exp1-qr", "exp1", "r-exp1", t0 + 400, poll_s=100, retry_s=10, max_attempts=2, gcloud=gc,
+                               sleep=fake_clock.sleep, clock=fake_clock)
+        assert out["result"] == "deleted"
+        assert any("delete" in c for c in gc.calls)
+
+    def test_watchdog_unconfirmed_teardown_stays_open(self, pricing, fake_clock):
+        reserve_run(pricing, "r-exp1")
+        gc = LifecycleGcloud(fake_clock, [(0, "ACTIVE")], describe_error="UNAUTHENTICATED")
+        out = iac.run_watchdog("p", "z", "exp1-qr", "exp1", "r-exp1", fake_clock() + 200, poll_s=100, retry_s=10, max_attempts=2,
+                               gcloud=gc, sleep=fake_clock.sleep, clock=fake_clock)
+        assert out["result"] == "unconfirmed"
+        assert rows_of("settled") == []
+        assert rows_of("teardown_unconfirmed", "r-exp1")[0]["source"] == "watchdog"
+        assert [r["run_id"] for r in iac.open_reservations(iac.ledger_read())] == ["r-exp1"]
+
+
+class TestPollRecordsReadiness:
+    def poll(self, monkeypatch, capsys, state="ACTIVE", extra=()):
+        monkeypatch.setattr(iac, "run_gcloud", FakeGcloud([(has("describe"), iac.Proc(0, state, ""))]))
+        code = iac.main(["poll", "--project", "p", "--zone", "us-south1-a", "--name", "exp1-qr", "--timeout-min", "1",
+                         "--interval-s", "0", "--json"] + list(extra))
+        return code, json.loads(capsys.readouterr().out)
+
+    def test_poll_records_ready_against_open_reservation(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-exp1")
+        code, body = self.poll(monkeypatch, capsys)
+        assert code == iac.EXIT_OK and body["outcome"] == "ready" and body["ledger_recorded"] is True
+        ready = rows_of("ready", "r-exp1")
+        assert len(ready) == 1 and ready[0]["source"] == "poll"
+        rec = iac.ledger_settle("exp1", "teardown", run_id="r-exp1", now=iac.utcnow() + dt.timedelta(minutes=10))
+        assert rec["actual_est_usd"] > 0 and rec["usage"] == "observed"
+
+    def test_poll_is_idempotent(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-exp1")
+        self.poll(monkeypatch, capsys)
+        _, body = self.poll(monkeypatch, capsys)
+        assert body["ledger_recorded"] is False
+        assert len(rows_of("ready", "r-exp1")) == 1
+
+    def test_poll_with_explicit_run_id_picks_that_run(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-old")
+        reserve_run(pricing, "r-new")
+        self.poll(monkeypatch, capsys, extra=["--run-id", "r-old"])
+        assert [r["run_id"] for r in rows_of("ready")] == ["r-old"]
+
+    def test_poll_not_ready_records_nothing(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-exp1")
+        code, body = self.poll(monkeypatch, capsys, state="FAILED")
+        assert code == iac.EXIT_ERROR and "ledger_recorded" not in body
+        assert rows_of("ready") == []
+
+    def test_poll_without_any_reservation_is_harmless(self, monkeypatch, capsys):
+        code, body = self.poll(monkeypatch, capsys)
+        assert code == iac.EXIT_OK and body["ledger_recorded"] is False
+        assert iac.ledger_read() == []
+
+    def test_poll_after_settlement_does_not_reopen(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-exp1")
+        iac.ledger_settle("exp1", "teardown", run_id="r-exp1", now=NOW)
+        _, body = self.poll(monkeypatch, capsys)
+        assert body["ledger_recorded"] is False and rows_of("ready") == []
+
+    def test_poll_and_watchdog_both_report_once(self, pricing, monkeypatch, capsys, fake_clock):
+        reserve_run(pricing, "r-exp1")
+        self.poll(monkeypatch, capsys)
+        gc = LifecycleGcloud(fake_clock, [(0, "ACTIVE")])
+        iac.run_watchdog("p", "z", "exp1-qr", "exp1", "r-exp1", fake_clock() + 200, poll_s=100, retry_s=10, gcloud=gc,
+                         sleep=fake_clock.sleep, clock=fake_clock)
+        assert len(rows_of("ready", "r-exp1")) == 1 and len(rows_of("settled", "r-exp1")) == 1
+
+
+class TestSettleByRunId:
+    def test_reused_node_name_settles_exact_run(self, pricing):
+        reserve_run(pricing, "r-a")
+        reserve_run(pricing, "r-b")
+        iac.ledger_mark_ready("r-a", now=NOW)
+        rec = iac.ledger_settle("exp1", "watchdog_deleted", run_id="r-a", now=NOW + dt.timedelta(minutes=10))
+        assert rec["run_id"] == "r-a" and rec["actual_est_usd"] > 0
+        assert [r["run_id"] for r in iac.open_reservations(iac.ledger_read())] == ["r-b"]
+        rec_b = iac.ledger_settle("exp1", "teardown", run_id="r-b", now=NOW + dt.timedelta(minutes=10))
+        assert rec_b["run_id"] == "r-b" and rec_b["actual_est_usd"] == 0.0
+
+    def test_name_fallback_is_still_newest_open(self, pricing):
+        reserve_run(pricing, "r-a")
+        reserve_run(pricing, "r-b")
+        assert iac.ledger_settle("exp1", "teardown", now=NOW)["run_id"] == "r-b"
+
+    def test_unknown_or_settled_run_id_returns_none_and_never_falls_back_to_name(self, pricing):
+        reserve_run(pricing, "r-a")
+        assert iac.ledger_settle("exp1", "teardown", run_id="ghost", now=NOW) is None
+        assert iac.ledger_settle("exp1", "teardown", run_id="r-a", now=NOW) is not None
+        assert iac.ledger_settle("exp1", "teardown", run_id="r-a", now=NOW) is None
+        assert len(rows_of("settled")) == 1
+
+    def test_ready_for_old_run_does_not_bill_reused_name(self, pricing):
+        reserve_run(pricing, "r-a")
+        iac.ledger_mark_ready("r-a", now=NOW)
+        reserve_run(pricing, "r-b")
+        rec = iac.ledger_settle("exp1", "launch_failed", run_id="r-b", now=NOW + dt.timedelta(hours=1))
+        assert rec["actual_est_usd"] == 0.0 and rec["reached_ready"] is False
+
+    def test_watchdog_for_old_run_does_not_settle_newer_same_name(self, pricing, fake_clock):
+        reserve_run(pricing, "r-a")
+        reserve_run(pricing, "r-b")
+        gc = LifecycleGcloud(fake_clock, [(0, "ACTIVE")])
+        iac.run_watchdog("p", "z", "exp1-qr", "exp1", "r-a", fake_clock() + 200, poll_s=100, retry_s=10, gcloud=gc,
+                         sleep=fake_clock.sleep, clock=fake_clock)
+        assert [r["run_id"] for r in rows_of("settled")] == ["r-a"]
+        assert [r["run_id"] for r in rows_of("ready")] == ["r-a"]
+
+    def test_failed_launch_settles_its_own_run_even_if_name_was_reserved_again(self, pricing):
+        spec, quote, plan = TestLaunchExecution().setup_plan(pricing)
+        clock, sleep = TestLaunchExecution().clock()
+        gc = FakeGcloud([(has("describe"), iac.Proc(1, "", "NOT_FOUND"))])
+
+        def spawn_then_collide(argv, log):
+            iac.ledger_reserve(quote, {"run_id": "r-other", "node": plan["node"], "qr": plan["qr"]})
+            raise RuntimeError("watchdog spawn failed")
+
+        with pytest.raises(RuntimeError):
+            iac.execute_launch(plan, spec, quote, gc, spawn_then_collide, sleep, clock)
+        settled = rows_of("settled")
+        assert len(settled) == 1 and settled[0]["run_id"] != "r-other"
+        assert [r["run_id"] for r in iac.open_reservations(iac.ledger_read())] == ["r-other"]
+
+    def test_cli_teardown_run_id_settles_exact_run(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-a")
+        reserve_run(pricing, "r-b")
+        monkeypatch.setattr(iac, "delete_targets", lambda *a, **k: {"qr": "GONE", "vm": "GONE", "confirmed_gone": True, "errors": []})
+        code = iac.main(["teardown", "--project", "p", "--zone", "us-south1-a", "--name", "exp1", "--run-id", "r-a", "--json"])
+        capsys.readouterr()
+        assert code == iac.EXIT_OK
+        assert [r["run_id"] for r in rows_of("settled")] == ["r-a"]
+
+    def test_cli_teardown_unconfirmed_keeps_run_open(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-a")
+        monkeypatch.setattr(iac, "delete_targets", lambda *a, **k: {"qr": "UNKNOWN", "vm": "UNKNOWN", "confirmed_gone": False, "errors": []})
+        code = iac.main(["teardown", "--project", "p", "--zone", "us-south1-a", "--name", "exp1", "--run-id", "r-a", "--json"])
+        capsys.readouterr()
+        assert code == iac.EXIT_ERROR
+        assert rows_of("settled") == [] and rows_of("teardown_unconfirmed")[0]["run_id"] == "r-a"
+
+
+class TestUnconfirmedTeardownStaysOpen:
+    def test_not_armed_launch_failure_with_unconfirmed_deletion_is_not_settled(self, pricing, fake_clock):
+        spec, quote, plan = TestLaunchExecution().setup_plan(pricing)
+        gc = FakeGcloud([(has("create"), iac.Proc(1, "", "UNAUTHENTICATED: auth expired")),
+                         (has("describe"), iac.Proc(1, "", "UNAUTHENTICATED: auth expired"))])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, fake_clock.sleep, fake_clock)
+        assert out["ok"] is False and out["teardown"]["confirmed_gone"] is False
+        assert rows_of("settled") == []
+        unconfirmed = rows_of("teardown_unconfirmed", out["run_id"])
+        assert len(unconfirmed) == 1 and unconfirmed[0]["armed"] is False
+        assert [r["run_id"] for r in iac.open_reservations(iac.ledger_read())] == [out["run_id"]]
+
+    def test_unconfirmed_open_reservation_can_still_be_settled_later_by_run_id(self, pricing, fake_clock):
+        spec, quote, plan = TestLaunchExecution().setup_plan(pricing)
+        gc = FakeGcloud([(has("create"), iac.Proc(1, "", "UNAUTHENTICATED")), (has("describe"), iac.Proc(1, "", "UNAUTHENTICATED"))])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, fake_clock.sleep, fake_clock)
+        later = LifecycleGcloud(fake_clock, [(0, None)])
+        iac.run_watchdog("p", "z", plan["qr"], plan["node"], out["run_id"], fake_clock() + 5000, poll_s=100, retry_s=10,
+                         gcloud=later, sleep=fake_clock.sleep, clock=fake_clock)
+        assert [r["run_id"] for r in rows_of("settled")] == [out["run_id"]]
+
+    def test_armed_failed_poll_with_unconfirmed_deletion_stays_open_for_watchdog(self, pricing, fake_clock):
+        spec, quote, plan = TestLaunchExecution().setup_plan(pricing)
+        gc = LifecycleGcloud(fake_clock, [(0, "WAITING_FOR_RESOURCES")], describe_error="HTTPError 503 unavailable")
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 5, fake_clock.sleep, fake_clock)
+        assert out["ok"] is False and out["outcome"] == "timeout" and out["teardown"]["confirmed_gone"] is False
+        assert rows_of("settled") == []
+        assert rows_of("teardown_unconfirmed", out["run_id"])[0]["armed"] is True
+
+    def test_confirmed_teardown_after_accepted_create_is_unobserved_not_zero(self, pricing, fake_clock):
+        spec, quote, plan = TestLaunchExecution().setup_plan(pricing)
+        gc = LifecycleGcloud(fake_clock, [(0, "FAILED")])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 5, fake_clock.sleep, fake_clock)
+        assert out["outcome"] == "failed" and out["submitted"] is True and out["teardown"]["confirmed_gone"] is True
+        settled = rows_of("settled", out["run_id"])[0]
+        assert settled["reason"] == "launch_failed" and settled["usage"] == "unobserved"
+
+    def test_ledger_cli_reports_open_and_unobserved(self, pricing, monkeypatch, capsys):
+        reserve_run(pricing, "r-a")
+        reserve_run(pricing, "r-b", name="exp2")
+        iac.ledger_settle("exp2", "teardown", run_id="r-b", now=NOW)
+        assert iac.main(["ledger", "--json"]) == iac.EXIT_OK
+        body = json.loads(capsys.readouterr().out)
+        assert body["open_reservations"] == 1 and body["unobserved_usage"] == 1
+
+
+class TestWatchdogSpawnFailure:
+    def test_spawn_failure_tears_down_and_settles_unobserved_by_run_id(self, pricing, fake_clock):
+        spec, quote, plan = TestLaunchExecution().setup_plan(pricing)
+        gc = LifecycleGcloud(fake_clock, [(0, "WAITING_FOR_RESOURCES")])
+
+        def boom(argv, log):
+            raise OSError("cannot spawn watchdog")
+
+        with pytest.raises(OSError):
+            iac.execute_launch(plan, spec, quote, gc, boom, fake_clock.sleep, fake_clock, wait=False)
+        assert any(c[3] == "delete" for c in gc.calls)
+        settled = rows_of("settled")
+        assert len(settled) == 1 and settled[0]["reason"] == "launch_failed"
+        assert settled[0]["usage"] == "unobserved"  # create was accepted: do not claim confirmed zero
+        assert settled[0]["run_id"] == rows_of("reserved")[0]["run_id"]
+
+    def test_spawn_failure_with_unconfirmed_teardown_stays_open_and_unarmed(self, pricing, fake_clock):
+        spec, quote, plan = TestLaunchExecution().setup_plan(pricing)
+        gc = LifecycleGcloud(fake_clock, [(0, "WAITING_FOR_RESOURCES")], describe_error="UNAUTHENTICATED")
+
+        def boom(argv, log):
+            raise OSError("cannot spawn watchdog")
+
+        with pytest.raises(OSError):
+            iac.execute_launch(plan, spec, quote, gc, boom, fake_clock.sleep, fake_clock, wait=False)
+        assert rows_of("settled") == []
+        unconfirmed = rows_of("teardown_unconfirmed")
+        assert len(unconfirmed) == 1 and unconfirmed[0]["armed"] is False
+
+
+class TestLedgerLocking:
+    def test_mark_ready_idempotent_and_ignores_settled_or_unknown(self, pricing):
+        reserve_run(pricing, "r-exp1")
+        assert iac.ledger_mark_ready("r-exp1", now=NOW, source="poll", observed_state="ACTIVE") is True
+        assert iac.ledger_mark_ready("r-exp1", now=NOW + dt.timedelta(minutes=1)) is False
+        assert iac.ledger_mark_ready("ghost", now=NOW) is False
+        assert iac.ledger_mark_ready(name="nobody", now=NOW) is False
+        assert iac.ledger_mark_ready(now=NOW) is False
+        iac.ledger_settle("exp1", "teardown", run_id="r-exp1", now=NOW + dt.timedelta(minutes=5))
+        assert iac.ledger_mark_ready("r-exp1", now=NOW + dt.timedelta(minutes=9)) is False
+        assert len(rows_of("ready")) == 1
+        assert rows_of("ready")[0]["ts"] == iac.iso(NOW)
+
+    def test_mark_ready_by_name_matches_node_or_qr(self, pricing):
+        reserve_run(pricing, "r-exp1")
+        assert iac.ledger_mark_ready(name="exp1-qr", now=NOW) is True
+
+    def test_concurrent_ready_and_settle_write_each_row_once(self, pricing):
+        runs = ["r%02d" % i for i in range(12)]
+        for rid in runs:
+            reserve_run(pricing, rid, name="n" + rid)
+        script = (
+            "import importlib.util, sys\n"
+            "s = importlib.util.spec_from_file_location('m', %r)\n"
+            "m = importlib.util.module_from_spec(s); sys.modules['m'] = m; s.loader.exec_module(m)\n"
+            "won = 0\n"
+            "for rid in sys.argv[1:]:\n"
+            "    m.ledger_mark_ready(rid, source='proc')\n"
+            "    if m.ledger_settle('n' + rid, 'race', run_id=rid) is not None:\n"
+            "        won += 1\n"
+            "print(won)\n" % str(TOOL)
+        )
+        procs = [subprocess.Popen([sys.executable, "-c", script] + runs, stdout=subprocess.PIPE, text=True, env=dict(os.environ))
+                 for _ in range(5)]
+        won = 0
+        for proc in procs:
+            out, _ = proc.communicate(timeout=120)
+            assert proc.returncode == 0
+            won += int(out.strip())
+        assert won == len(runs)
+        for rid in runs:
+            assert len(rows_of("ready", rid)) <= 1
+            assert len(rows_of("settled", rid)) == 1
+        assert iac.open_reservations(iac.ledger_read()) == []
+
+    def test_settle_usage_labels(self, pricing):
+        reserve_run(pricing, "r-a", name="a")
+        reserve_run(pricing, "r-b", name="b")
+        reserve_run(pricing, "r-c", name="c")
+        assert iac.ledger_settle("a", "x", run_id="r-a", now=NOW, confirmed_zero=True)["usage"] == "confirmed_zero"
+        assert iac.ledger_settle("b", "x", run_id="r-b", now=NOW)["usage"] == "unobserved"
+        assert iac.ledger_settle("c", "x", run_id="r-c", now=NOW, ran_s=30)["usage"] == "observed"
+
+
+class TestShellLibAsyncSemantics:
+    def test_poll_wrapper_forwards_run_id(self):
+        body = 'tpu_iac() { echo "$@"; }; tpu_qr_poll us-south1-a exp1-qr 5 rid1'
+        out = subprocess.run(["bash", "-c", "source %s; %s" % (LIB, body)], capture_output=True, text=True,
+                             env=dict(os.environ, GCP_PROJECT_ID="p"), timeout=60)
+        assert out.returncode == 0, out.stderr
+        assert "--name exp1-qr" in out.stdout and "--run-id rid1" in out.stdout
+
+    def test_poll_wrapper_without_run_id_is_unchanged(self):
+        body = 'tpu_iac() { echo "$@"; }; tpu_qr_poll us-south1-a exp1-qr'
+        out = subprocess.run(["bash", "-c", "source %s; %s" % (LIB, body)], capture_output=True, text=True,
+                             env=dict(os.environ, GCP_PROJECT_ID="p"), timeout=60)
+        assert "--timeout-min 35" in out.stdout and "--run-id" not in out.stdout
+
+    def test_qr_create_is_documented_as_submission_only(self):
+        text = LIB.read_text()
+        assert "SUBMIT ONLY" in text and "SUBMITTED" in text and "tpu_qr_poll" in text
 
 
 class TestRefreshPricing:
