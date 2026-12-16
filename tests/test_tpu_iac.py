@@ -489,6 +489,42 @@ class TestStartupScript:
         s = self.script()
         assert "@" not in s.replace("@@", "")
 
+    def test_failing_setup_still_deletes_qr_vm_and_shuts_down(self, tmp_path):
+        stubs = tmp_path / "bin"
+        stubs.mkdir()
+        log = tmp_path / "calls.log"
+        for name in ("gcloud", "shutdown"):
+            stub = stubs / name
+            stub.write_text('#!/bin/bash\necho "%s $*" >> "%s"\nexit 0\n' % (name, log), encoding="utf-8")
+            stub.chmod(0o755)
+        f = tmp_path / "s.sh"
+        f.write_text(self.script(setup_cmd="false"), encoding="utf-8")
+        env = dict(os.environ, PATH="%s:%s" % (stubs, os.environ["PATH"]))
+        done = subprocess.run(["bash", str(f)], capture_output=True, text=True, env=env, timeout=60)
+        calls = log.read_text(encoding="utf-8")
+        assert done.returncode == 1, done.stderr
+        assert "unbound variable" not in done.stderr
+        assert "gcloud compute tpus queued-resources delete" in calls
+        assert "gcloud compute tpus tpu-vm delete" in calls
+        assert "shutdown -h now" in calls
+        assert "storage rsync" not in calls
+
+    @pytest.mark.parametrize("bucket", ["bkt", "gs://bkt", "gs://bkt/"])
+    def test_bucket_gs_prefix_normalized(self, bucket):
+        spec = make_spec()
+        s = iac.build_startup_script(spec, spec.ttl_min, "proj", bucket)
+        assert "TPU_IAC_BUCKET=bkt\n" in s
+        assert "gs://gs://" not in s
+
+    @pytest.mark.parametrize("bucket", ["bkt", "gs://bkt"])
+    def test_plan_bucket_gs_prefix_normalized(self, pricing, bucket):
+        spec = make_spec(bucket=bucket, project="proj")
+        quote = iac.price_quote(pricing, spec.tpu_type, spec.zone, spec.ttl_min)
+        plan = iac.build_plan(spec, pricing, NOW, None, quote, False)
+        assert plan["bucket"] == "bkt"
+        assert plan["xla_cache_dir"].startswith("gs://bkt/xla-cache/")
+        assert "gs://gs://" not in plan["startup_script"] + plan["xla_cache_dir"]
+
 
 class TestLedger:
     def reserve(self, pricing, name="exp1", ttl=60, **kw):
@@ -947,6 +983,46 @@ class TestAuditLive:
         assert ("missing_ttl_label", "bad") in kinds and ("not_spot", "bad") in kinds
         assert not any(v["name"] == "good" for v in report["violations"])
         assert report["queued_resources"][0]["name"] == "q1"
+
+    def qr_report(self, pricing, zone, qr):
+        def gc(args, timeout=300):
+            if "queued-resources" in args:
+                return iac.Proc(0, json.dumps([qr]), "")
+            return iac.Proc(0, "[]", "")
+        return iac.audit_live("p", pricing, [zone], gc)
+
+    @staticmethod
+    def qr(spot=True, ttl="30", acc="v6e-8", ext=False, state="WAITING_FOR_RESOURCES"):
+        node = {"acceleratorType": acc, "labels": {"ttl-min": ttl} if ttl else {}, "networkConfig": {"enableExternalIps": ext}}
+        item = {"name": "projects/p/locations/z/queuedResources/qq", "state": {"state": state}, "tpu": {"nodeSpec": [{"node": node}]}}
+        if spot:
+            item["spot"] = {}
+        return item
+
+    def test_qr_compliant_no_violations(self, pricing):
+        report = self.qr_report(pricing, "us-south1-a", self.qr())
+        assert report["violations"] == [] and report["unknown"] == []
+        assert report["totals"]["live_usd_hr"] == 0.0
+
+    def test_qr_missing_spot_and_ttl_in_trap_zone(self, pricing):
+        report = self.qr_report(pricing, "us-east5-a", self.qr(spot=False, ttl=None, ext=True, acc="v5litepod-8"))
+        kinds = {v["kind"] for v in report["violations"] if v["name"] == "qq"}
+        assert {"missing_ttl_label", "not_spot", "ext_ip"} <= kinds
+        assert report["totals"]["live_usd_hr"] == 0.0
+
+    def test_qr_trap_zone_flagged(self, pricing):
+        report = self.qr_report(pricing, "us-east5-a", self.qr())
+        assert ("trap_region", "qq") in {(v["kind"], v["name"]) for v in report["violations"]}
+
+    def test_qr_malformed_reported_as_unknown(self, pricing):
+        bad = {"name": "projects/p/locations/z/queuedResources/qq", "state": {"state": "WAITING_FOR_RESOURCES"}}
+        report = self.qr_report(pricing, "us-south1-a", bad)
+        assert [u["name"] for u in report["unknown"]] == ["qq"]
+        assert report["violations"] == []
+
+    def test_qr_active_not_added_to_live_totals(self, pricing):
+        report = self.qr_report(pricing, "us-south1-a", self.qr(state="ACTIVE"))
+        assert report["totals"]["live_usd_hr"] == 0.0
 
     def test_live_vs_optimal(self, pricing):
         report = iac.audit_live("p", pricing, ["us-south1-a", "us-east5-a"], self.gc())
