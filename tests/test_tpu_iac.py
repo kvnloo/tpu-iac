@@ -559,7 +559,7 @@ class TestLedger:
         script = (
             "import importlib.util, sys\n"
             "s = importlib.util.spec_from_file_location('m', %r)\n"
-            "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+            "m = importlib.util.module_from_spec(s); sys.modules['m'] = m; s.loader.exec_module(m)\n"
             "for i in range(40):\n"
             "    m.ledger_append({'event': 'x', 'who': sys.argv[1], 'i': i, 'pad': 'y' * 300})\n" % str(TOOL)
         )
