@@ -10,14 +10,19 @@
 #   tpu_best_zone v6e-8
 #   tpu_preflight --type v6e-8 --zone us-south1-a --ttl-min 60 [extra args]
 #   tpu_launch --name NAME --type v6e-8 --ttl-min 60 [--dry-run] [extra args]
-#   tpu_qr_create --name NAME --type v6e-8 --ttl-min 60 [extra args]   (create, do not wait)
-#   tpu_qr_poll ZONE QR_NAME [timeout-min]
+#   tpu_qr_create --name NAME --type v6e-8 --ttl-min 60 [extra args]   (SUBMIT ONLY: state SUBMITTED, ready=false)
+#   tpu_qr_poll ZONE QR_NAME [timeout-min] [run-id]   (confirms ACTIVE/READY and records it in the ledger)
 #   tpu_teardown ZONE NAME [--queued]
 #   tpu_audit_live
 #
 # Environment: GCP_PROJECT_ID, GCS_BUCKET, TPU_IAC_LEDGER, TPU_IAC_PY (interpreter),
 # TPU_IAC_SRC (source tree used when the tpu-iac console script is not installed).
 # Exit codes mirror the Python CLI: 0 ok, 1 error, 2 refused, 3 over ceiling, 4 timeout.
+#
+# tpu_qr_create is submission-only: exit 0 means the create call was ACCEPTED, not that hardware exists. The JSON
+# result says state=SUBMITTED, ready=false, ok=false. Capacity can still be rejected or never granted afterwards.
+# Use tpu_qr_poll (exit 0 only on ACTIVE/READY) to confirm readiness; the detached watchdog also records readiness
+# and always deletes at the deadline, settling the reservation by run id.
 
 TPU_IAC_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 TPU_IAC_PY="${TPU_IAC_PY:-python3}"
@@ -59,8 +64,12 @@ tpu_qr_create() {
 }
 
 tpu_qr_poll() {
-  local zone="$1" name="$2" timeout="${3:-35}"
-  tpu_iac poll --project "${GCP_PROJECT_ID:?GCP_PROJECT_ID is required}" --zone "$zone" --name "$name" --timeout-min "$timeout"
+  local zone="$1" name="$2" timeout="${3:-35}" run_id="${4:-}"
+  if [ -n "$run_id" ]; then
+    tpu_iac poll --project "${GCP_PROJECT_ID:?GCP_PROJECT_ID is required}" --zone "$zone" --name "$name" --timeout-min "$timeout" --run-id "$run_id"
+  else
+    tpu_iac poll --project "${GCP_PROJECT_ID:?GCP_PROJECT_ID is required}" --zone "$zone" --name "$name" --timeout-min "$timeout"
+  fi
 }
 
 tpu_teardown() {

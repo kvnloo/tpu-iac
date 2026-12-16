@@ -425,17 +425,56 @@ def ledger_append(record: Dict[str, Any], path: Optional[Any] = None) -> None:
         os.close(fd)
 
 
-def ledger_read(path: Optional[Any] = None) -> List[Dict[str, Any]]:
-    target = Path(path) if path else ledger_path()
-    if not target.exists():
-        return []
+def _parse_rows(text: str) -> List[Dict[str, Any]]:
     rows = []
-    for line in target.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         try:
             rows.append(json.loads(line))
         except ValueError:
             continue
     return rows
+
+
+def ledger_read(path: Optional[Any] = None) -> List[Dict[str, Any]]:
+    target = Path(path) if path else ledger_path()
+    if not target.exists():
+        return []
+    return _parse_rows(target.read_text(encoding="utf-8"))
+
+
+def ledger_txn(fn: Callable[[List[Dict[str, Any]]], Tuple[Any, List[Dict[str, Any]]]], path: Optional[Any] = None) -> Any:
+    """Read-decide-append under ONE exclusive flock so concurrent settle/ready calls cannot double-write.
+
+    FN receives the rows read while the lock is held and returns (result, records_to_append).
+    """
+    target = Path(path) if path else ledger_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(target), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            chunks = []
+            while True:
+                block = os.read(fd, 1 << 20)
+                if not block:
+                    break
+                chunks.append(block)
+            result, records = fn(_parse_rows(b"".join(chunks).decode("utf-8", errors="replace")))
+            for record in records:
+                os.write(fd, (json.dumps(record, default=_json_default, sort_keys=True) + "\n").encode("utf-8"))
+            if records:
+                os.fsync(fd)
+            return result
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def open_reservations(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    settled = {r.get("run_id") for r in rows if r.get("event") == "settled"}
+    return [r for r in rows if r.get("event") == "reserved" and r.get("run_id") not in settled]
 
 
 def ledger_reserve(quote: Dict[str, Any], run: Dict[str, Any], path: Optional[Any] = None, now: Optional[dt.datetime] = None) -> Dict[str, Any]:
@@ -450,8 +489,43 @@ def ledger_reserve(quote: Dict[str, Any], run: Dict[str, Any], path: Optional[An
     return record
 
 
-def ledger_mark_ready(run_id: str, path: Optional[Any] = None, now: Optional[dt.datetime] = None) -> None:
-    ledger_append({"event": "ready", "run_id": run_id, "ts": iso(now or utcnow())}, path)
+def ledger_mark_ready(
+    run_id: Optional[str] = None,
+    path: Optional[Any] = None,
+    now: Optional[dt.datetime] = None,
+    name: Optional[str] = None,
+    source: Optional[str] = None,
+    observed_state: Optional[str] = None,
+) -> bool:
+    """Record an observed ACTIVE/READY against the original reservation, once, under the ledger lock.
+
+    Target the reservation by RUN_ID; without it, by the newest open reservation whose node or QR name is NAME.
+    Returns True only when a new ready row was written. A settled or already-ready run is a no-op, so poll and
+    watchdog can both report readiness without double counting.
+    """
+    stamp = iso(now or utcnow())
+
+    def txn(rows: List[Dict[str, Any]]) -> Tuple[bool, List[Dict[str, Any]]]:
+        candidates = open_reservations(rows)
+        if run_id:
+            candidates = [r for r in candidates if r.get("run_id") == run_id]
+        elif name:
+            candidates = [r for r in candidates if name in (r.get("name"), r.get("qr"))]
+        else:
+            candidates = []
+        if not candidates:
+            return False, []
+        target = candidates[-1]["run_id"]
+        if any(r.get("event") == "ready" and r.get("run_id") == target for r in rows):
+            return False, []
+        record: Dict[str, Any] = {"event": "ready", "run_id": target, "ts": stamp}
+        if source:
+            record["source"] = source
+        if observed_state:
+            record["observed_state"] = observed_state
+        return True, [record]
+
+    return bool(ledger_txn(txn, path))
 
 
 def ledger_settle(
@@ -462,36 +536,49 @@ def ledger_settle(
     ran_s: Optional[float] = None,
     reached_ready: Optional[bool] = None,
     observed_active: bool = False,
+    run_id: Optional[str] = None,
+    confirmed_zero: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Close the newest unsettled reservation for NAME with an uncapped actual estimate, never $0 for a VM that ran."""
+    """Close one open reservation with an uncapped actual estimate, never $0 for a VM that ran.
+
+    With RUN_ID the exact reservation is settled (a reused node NAME can never charge the wrong run, and an
+    unknown or already-settled RUN_ID returns None). Without it the newest open reservation for NAME is used.
+    The record's ``usage`` separates what was seen: ``observed`` (ready/active/runtime seen), ``confirmed_zero``
+    (the caller proved nothing was ever provisioned) and ``unobserved`` (never seen ready, execution unknown).
+    """
     now = now or utcnow()
-    rows = ledger_read(path)
-    settled = {r.get("run_id") for r in rows if r.get("event") == "settled"}
-    reserved = [r for r in rows if r.get("event") == "reserved" and r.get("name") == name and r.get("run_id") not in settled]
-    if not reserved:
-        return None
-    res = reserved[-1]
-    ready = [r for r in rows if r.get("event") == "ready" and r.get("run_id") == res["run_id"]]
-    if reached_ready is None:
-        reached_ready = bool(ready) or observed_active
-    if ran_s is None:
-        if ready:
-            ran_s = (now - parse_time(ready[0]["ts"])).total_seconds()
-        elif observed_active:
-            ran_s = (now - parse_time(res["ts"])).total_seconds()
-        else:
-            ran_s = 0.0
-    ran_s = max(float(ran_s), 0.0)
-    billed_s = max(ran_s, MIN_BILLED_S) if (reached_ready or ran_s > 0) else 0.0
-    compute = Decimal(str(res["rate_usd_per_chip_hr"])) * int(res["chips"]) * Decimal(str(billed_s)) / Decimal(3600)
-    transfer = Decimal(str(res["transfer_usd"])) if reached_ready else Decimal(0)
-    record = {
-        "event": "settled", "run_id": res["run_id"], "ts": iso(now), "name": name, "reason": reason,
-        "reached_ready": bool(reached_ready), "ran_s": round(ran_s, 3), "billed_s": round(billed_s, 3),
-        "reserved_usd": res["reserved_usd"], "actual_est_usd": money(compute + transfer),
-    }
-    ledger_append(record, path)
-    return record
+
+    def txn(rows: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        candidates = open_reservations(rows)
+        candidates = [r for r in candidates if r.get("run_id") == run_id] if run_id else [r for r in candidates if r.get("name") == name]
+        if not candidates:
+            return None, []
+        res = candidates[-1]
+        ready = [r for r in rows if r.get("event") == "ready" and r.get("run_id") == res["run_id"]]
+        reached = reached_ready
+        if reached is None:
+            reached = bool(ready) or observed_active
+        seconds = ran_s
+        if seconds is None:
+            if ready:
+                seconds = (now - parse_time(ready[0]["ts"])).total_seconds()
+            elif observed_active:
+                seconds = (now - parse_time(res["ts"])).total_seconds()
+            else:
+                seconds = 0.0
+        seconds = max(float(seconds), 0.0)
+        billed_s = max(seconds, MIN_BILLED_S) if (reached or seconds > 0) else 0.0
+        compute = Decimal(str(res["rate_usd_per_chip_hr"])) * int(res["chips"]) * Decimal(str(billed_s)) / Decimal(3600)
+        transfer = Decimal(str(res["transfer_usd"])) if reached else Decimal(0)
+        usage = "observed" if (reached or seconds > 0) else ("confirmed_zero" if confirmed_zero else "unobserved")
+        record = {
+            "event": "settled", "run_id": res["run_id"], "ts": iso(now), "name": res.get("name", name), "reason": reason,
+            "reached_ready": bool(reached), "usage": usage, "ran_s": round(seconds, 3), "billed_s": round(billed_s, 3),
+            "reserved_usd": res["reserved_usd"], "actual_est_usd": money(compute + transfer),
+        }
+        return record, [record]
+
+    return ledger_txn(txn, path)
 
 
 def parse_duration_min(text: str) -> Decimal:
@@ -831,23 +918,65 @@ def watchdog(
     gcloud: Optional[Callable[..., Proc]] = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
+    on_ready: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Layer 2: detached; deletes at the deadline; only confirmed NOT_FOUND counts as gone."""
+    """Layer 2: detached; deletes at the deadline; only confirmed NOT_FOUND counts as gone.
+
+    ON_READY is called once with the first observed ACTIVE/READY state (including one last look right before the
+    deadline delete), so a no-wait launch that really ran is recorded as ready before it is torn down and settled.
+    """
     gcloud = gcloud or run_gcloud
     gone_streak = 0
+    ready_state: Optional[str] = None
+
+    def observe() -> List[str]:
+        nonlocal ready_state
+        seen = [describe("qr", project, zone, qr, gcloud)] if qr else []
+        seen.append(describe("vm", project, zone, node, gcloud))
+        if ready_state is None:
+            for status, detail in seen:
+                if status == "EXISTS" and detail in QR_OK:
+                    ready_state = detail
+                    if on_ready is not None:
+                        on_ready(detail)
+                    break
+        return [status for status, _ in seen]
+
     while clock() < deadline_epoch:
-        statuses = [describe("qr", project, zone, qr, gcloud)[0]] if qr else []
-        statuses.append(describe("vm", project, zone, node, gcloud)[0])
+        statuses = observe()
         gone_streak = gone_streak + 1 if all(s == "GONE" for s in statuses) else 0
         if gone_streak >= 2:
-            return {"result": "gone_early", "attempts": 0}
+            return {"result": "gone_early", "attempts": 0, "ready_observed": ready_state}
         sleep(max(min(poll_s, deadline_epoch - clock()), 0))
+    if ready_state is None:
+        observe()
     for attempt in range(1, max_attempts + 1):
         outcome = delete_targets(project, zone, qr, node, gcloud)
         if outcome["confirmed_gone"]:
-            return {"result": "deleted", "attempts": attempt, "detail": outcome}
+            return {"result": "deleted", "attempts": attempt, "detail": outcome, "ready_observed": ready_state}
         sleep(retry_s)
-    return {"result": "unconfirmed", "attempts": max_attempts}
+    return {"result": "unconfirmed", "attempts": max_attempts, "ready_observed": ready_state}
+
+
+def run_watchdog(
+    project: str,
+    zone: str,
+    qr: Optional[str],
+    node: str,
+    run_id: str,
+    deadline_epoch: float,
+    ledger: Optional[Any] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Watchdog plus its ledger effects: readiness is recorded against RUN_ID, settlement targets RUN_ID."""
+    outcome = watchdog(project, zone, qr, node, deadline_epoch,
+                       on_ready=lambda state: ledger_mark_ready(run_id or None, ledger, name=node, source="watchdog", observed_state=state),
+                       **kwargs)
+    if outcome["result"] in ("deleted", "gone_early"):
+        ledger_settle(node, "watchdog_" + outcome["result"], ledger, run_id=run_id or None)
+    else:
+        ledger_append({"event": "teardown_unconfirmed", "run_id": run_id, "ts": iso(utcnow()), "name": node, "source": "watchdog"}, ledger)
+    return outcome
 
 
 QR_OK = ("ACTIVE", "READY")
@@ -894,26 +1023,38 @@ def execute_launch(
     wait: bool = True,
     interval_s: float = 30,
 ) -> Dict[str, Any]:
-    """Reserve spend, create, arm the watchdog, poll. Any failure or interrupt tears down (EXIT-trap layer)."""
+    """Reserve spend, create, arm the watchdog, poll. Any failure or interrupt tears down (EXIT-trap layer).
+
+    ``wait=False`` is submission-only: a successful create returns ``state="SUBMITTED"``, ``ready=False`` and
+    ``ok=False`` (``ok`` means hardware confirmed ACTIVE/READY). The reservation stays open; readiness is recorded
+    later by ``poll`` or the watchdog and the watchdog settles it by run id.
+    """
     gcloud = gcloud or run_gcloud
     spawn = spawn or spawn_watchdog
     run = {"run_id": uuid.uuid4().hex, "node": plan["node"], "qr": plan["qr"]}
     ledger_reserve(quote, run)
     atomic_write(Path(plan["startup_path"]), plan["startup_script"], 0o700)
-    result: Dict[str, Any] = {"run_id": run["run_id"], "name": plan["node"], "qr": plan["qr"], "state": None, "ok": False}
+    result: Dict[str, Any] = {"run_id": run["run_id"], "name": plan["node"], "qr": plan["qr"], "state": None, "ok": False,
+                              "ready": False, "submitted": False}
     armed = False
+    keep = False
+    create_failed = False
     try:
         created = gcloud(plan["create_argv"], 900)
         if created.rc != 0:
+            create_failed = True
             result["error"] = "create failed rc=%s: %s" % (created.rc, created.err.strip()[:300])
             return result
+        result["submitted"] = True
         deadline = clock() + plan["deadline_s"]
         pid = spawn(watchdog_argv(plan, run["run_id"], deadline), state_dir() / "watchdog" / (plan["name"] + ".log"))
         result["watchdog_pid"] = pid
         armed = True
         if not wait:
-            result["ok"] = True
-            result["state"] = "CREATED"
+            result["state"] = "SUBMITTED"
+            result["status"] = "submission_only"
+            result["note"] = "create accepted; hardware NOT confirmed. Run `tpu-iac poll` (records readiness) or let the watchdog observe it."
+            keep = True
             return result
         kind = "qr" if plan["qr"] else "vm"
         polled = poll_state(plan["project"], plan["zone"], plan["qr"] or plan["node"], kind,
@@ -921,17 +1062,22 @@ def execute_launch(
         result["state"] = polled["state"]
         result["outcome"] = polled["outcome"]
         if polled["outcome"] == "ready":
-            ledger_mark_ready(run["run_id"])
+            ledger_mark_ready(run["run_id"], source="launch", observed_state=polled["state"])
             result["ok"] = True
+            result["ready"] = True
+            keep = True
         return result
     finally:
-        if not result["ok"]:
+        if not keep:
             cleanup = delete_targets(plan["project"], plan["zone"], plan["qr"], plan["node"], gcloud)
             result["teardown"] = cleanup
-            if cleanup["confirmed_gone"] or not armed:
-                ledger_settle(plan["node"], "launch_failed" if cleanup["confirmed_gone"] else "launch_failed_unconfirmed")
+            if cleanup["confirmed_gone"]:
+                # Zero is only *confirmed* when the create call itself was rejected; any accepted create may have run.
+                ledger_settle(plan["node"], "launch_failed", run_id=run["run_id"], confirmed_zero=create_failed)
             else:
-                ledger_append({"event": "teardown_unconfirmed", "run_id": run["run_id"], "ts": iso(utcnow()), "name": plan["node"]})
+                # Never close a reservation on an unconfirmed deletion, armed or not: the resource may still be billing.
+                ledger_append({"event": "teardown_unconfirmed", "run_id": run["run_id"], "ts": iso(utcnow()), "name": plan["node"],
+                               "armed": armed, "reason": "launch_failed"})
 
 
 def audit_live(
@@ -1170,8 +1316,9 @@ def cmd_plan_launch(args: argparse.Namespace, launch: bool) -> int:
         return EXIT_OK
     result = execute_launch(plan, spec, quote, wait=not getattr(args, "no_wait", False), interval_s=args.poll_interval_s)
     result["cost"] = plan["cost"]
-    emit(args, result, lambda r: "launch %s: %s" % ("ok" if r["ok"] else "FAILED", r.get("state") or r.get("error")))
-    if result["ok"]:
+    emit(args, result, lambda r: "launch %s: %s" % (
+        "ok" if r["ok"] else ("SUBMITTED (not ready)" if r.get("status") == "submission_only" else "FAILED"), r.get("state") or r.get("error")))
+    if result["ok"] or result.get("status") == "submission_only":
         return EXIT_OK
     return EXIT_TIMEOUT if result.get("outcome") == "timeout" else EXIT_ERROR
 
@@ -1181,6 +1328,8 @@ def cmd_poll(args: argparse.Namespace) -> int:
     if not project:
         raise Refusal("--project or GCP_PROJECT_ID required", "env_missing")
     polled = poll_state(project, args.zone, args.name, "vm" if args.vm else "qr", args.timeout_min, args.interval_s)
+    if polled["outcome"] == "ready":
+        polled["ledger_recorded"] = ledger_mark_ready(args.run_id or None, name=args.name, source="poll", observed_state=polled["state"])
     print(dumps(polled) if args.json else "%s %s" % (polled["outcome"], polled["state"]))
     return {"ready": EXIT_OK, "timeout": EXIT_TIMEOUT}.get(polled["outcome"], EXIT_ERROR)
 
@@ -1221,20 +1370,18 @@ def cmd_teardown(args: argparse.Namespace) -> int:
         emit(args, payload, lambda p: "\n".join(p["commands"]))
         return EXIT_OK
     outcome = delete_targets(project, args.zone, qr, node)
+    run_id = getattr(args, "run_id", "") or None
     if outcome["confirmed_gone"]:
-        ledger_settle(node, "teardown")
+        ledger_settle(node, "teardown", run_id=run_id)
     else:
-        ledger_append({"event": "teardown_unconfirmed", "ts": iso(utcnow()), "name": node, "detail": outcome})
+        ledger_append({"event": "teardown_unconfirmed", "run_id": run_id, "ts": iso(utcnow()), "name": node, "detail": outcome})
     emit(args, outcome, lambda o: "teardown: qr=%s vm=%s%s" % (o["qr"], o["vm"], "" if o["confirmed_gone"] else " (NOT confirmed gone)"))
     return EXIT_OK if outcome["confirmed_gone"] else EXIT_ERROR
 
 
 def cmd_watchdog(args: argparse.Namespace) -> int:
-    outcome = watchdog(args.project, args.zone, args.qr, args.node, args.deadline_epoch, args.poll_s, args.retry_s, args.max_attempts)
-    if outcome["result"] in ("deleted", "gone_early"):
-        ledger_settle(args.node, "watchdog_" + outcome["result"])
-    else:
-        ledger_append({"event": "teardown_unconfirmed", "run_id": args.run_id, "ts": iso(utcnow()), "name": args.node})
+    outcome = run_watchdog(args.project, args.zone, args.qr, args.node, args.run_id, args.deadline_epoch,
+                           poll_s=args.poll_s, retry_s=args.retry_s, max_attempts=args.max_attempts)
     print(dumps(outcome, None))
     return EXIT_OK if outcome["result"] != "unconfirmed" else EXIT_ERROR
 
@@ -1257,8 +1404,10 @@ def cmd_ledger(args: argparse.Namespace) -> int:
     rows = ledger_read()
     reserved = sum(Decimal(str(r["reserved_usd"])) for r in rows if r.get("event") == "reserved")
     actual = sum(Decimal(str(r["actual_est_usd"])) for r in rows if r.get("event") == "settled")
-    summary = {"path": str(ledger_path()), "records": len(rows), "reserved_usd": money(reserved), "actual_est_usd": money(actual)}
-    emit(args, summary, lambda s: "%(records)d records, reserved $%(reserved_usd).6f, actual est $%(actual_est_usd).6f (%(path)s)" % s)
+    unobserved = sum(1 for r in rows if r.get("event") == "settled" and r.get("usage") == "unobserved")
+    summary = {"path": str(ledger_path()), "records": len(rows), "reserved_usd": money(reserved), "actual_est_usd": money(actual),
+               "open_reservations": len(open_reservations(rows)), "unobserved_usage": unobserved}
+    emit(args, summary, lambda s: "%(records)d records, reserved $%(reserved_usd).6f, actual est $%(actual_est_usd).6f, %(open_reservations)d open, %(unobserved_usage)d unobserved-usage (%(path)s)" % s)
     return EXIT_OK
 
 
@@ -1312,6 +1461,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vm", action="store_true")
     p.add_argument("--timeout-min", type=float, default=35)
     p.add_argument("--interval-s", type=float, default=30)
+    p.add_argument("--run-id", default="", help="reservation to record readiness against (default: newest open one for --name)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_poll)
 
@@ -1321,6 +1471,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--name")
     p.add_argument("--queued", action="store_true")
     p.add_argument("--node-id")
+    p.add_argument("--run-id", default="", help="settle exactly this reservation (default: newest open one for the node name)")
     p.add_argument("--prefix")
     p.add_argument("--yes", action="store_true")
     p.add_argument("--dry-run", action="store_true")

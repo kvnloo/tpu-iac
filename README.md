@@ -57,6 +57,12 @@ price | ladder | refresh-pricing | preflight | plan | launch | poll | teardown |
 
 Append-only JSONL at `~/.local/state/tpu-iac/spend_ledger.jsonl` (override: `TPU_IAC_LEDGER`), written under `flock`. Events: `reserved`, `ready`, `settled`, `teardown_unconfirmed`. A VM that ran is billed at least 60 s and never logged as $0.
 
+- `launch --no-wait` is **submission-only**: it returns `state: SUBMITTED`, `ready: false`, `ok: false` (exit 0 means the create call was accepted, not that hardware exists). Capacity may still be rejected or never granted.
+- Readiness (`ACTIVE`/`READY`) is recorded once per run, under the ledger lock, by whichever sees it first: `poll` (`--run-id`, or the newest open reservation for `--name`) or the detached watchdog (which also looks once more just before its deadline delete). A later settle therefore bills a no-wait TPU that ran instead of logging $0.
+- Settlement targets the exact `run_id` wherever it is known (`launch`, the watchdog, `teardown --run-id`), so a reused node name cannot charge the wrong run. Without a run id the newest open reservation for the name is used.
+- A reservation is only settled once teardown is confirmed (two-`NOT_FOUND` / describe-verified); otherwise a `teardown_unconfirmed` row is appended and the reservation stays open.
+- `settled.usage` separates `observed` (ready/active/runtime seen), `confirmed_zero` (the create call itself was rejected and deletion confirmed) and `unobserved` (never seen ready, so execution is unknown, not proven zero). `tpu-iac ledger` reports `open_reservations` and `unobserved_usage`.
+
 ## XLA compilation cache
 
 The startup script exports `JAX_COMPILATION_CACHE_DIR=gs://<bucket>/xla-cache/<exp>/<type>/<jax_ver>` and runs a `gcloud storage rsync` every 300 s plus once at self-delete, so a preempted Spot VM keeps its compiled graphs. A guest `libtpu` preflight (`jax.devices()`) self-deletes the node if no TPU is visible.
