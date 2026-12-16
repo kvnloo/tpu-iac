@@ -14,6 +14,8 @@
 #   tpu_qr_poll ZONE QR_NAME [timeout-min] [run-id]   (confirms ACTIVE/READY and records it in the ledger)
 #   tpu_teardown ZONE NAME [--queued]
 #   tpu_audit_live
+#   tpu_iac_route --pattern dense_matmul [--strict] [extra args]     (placement advice, zero cloud calls)
+#   tpu_iac_roi --tpu-compute-usd X --expected-savings-usd S [extra args]   (ROI gate, zero cloud calls)
 #
 # Environment: GCP_PROJECT_ID, GCS_BUCKET, TPU_IAC_LEDGER, TPU_IAC_PY (interpreter),
 # TPU_IAC_SRC (source tree used when the tpu-iac console script is not installed).
@@ -88,4 +90,12 @@ tpu_ledger() {
 
 tpu_launch() {
   tpu_iac launch "$@"
+}
+
+tpu_iac_route() {
+  tpu_iac route "$@"
+}
+
+tpu_iac_roi() {
+  tpu_iac roi "$@"
 }

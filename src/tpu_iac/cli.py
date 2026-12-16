@@ -8,14 +8,18 @@ Commands:
   refresh-pricing [--pricing PATH] [--out PATH] [--allow-missing]
   ladder --type v6e-8 [--exclude-zones Z1,Z2] [--allow-expensive-zone] [--json]
   preflight  (--type T --zone Z --ttl-min M | --config FILE | --gcloud-cmd STR | --gcloud-cmd-file FILE) [--smoke-cmd CMD]
+             [--workload-pattern P [--has-cpu-comparator] [--allow-tpu-override]] [--expected-savings-usd S] [--min-factory-roi R]
   plan | launch --name N --type T [--zone Z] --ttl-min M [--direct] [--dry-run] ...
   poll --project P --zone Z --name N [--vm] [--timeout-min M]
   teardown --project P --zone Z --name N [--queued] [--node-id N] [--dry-run] | --prefix PFX --yes
   audit-live --project P [--zones Z1,Z2] [--json] [--fail-on-violation]
   ledger [--json]
+  route  (--pattern P | --spec JSON) [--compile-share-est F] [--has-cpu-comparator] [--allow-tpu-override] [--strict] [--json]
+  roi    (--tpu-compute-usd X | --accelerator T --zone Z --ttl-min M | --ledger FILE) [--expected-savings-usd S]
+         [--validated-improvements N] [--min-factory-roi R] [--min-validated-per-usd V] [--json]
   watchdog ...   (spawned detached by launch)
 
-Exit codes: 0 ok, 1 runtime error, 2 refused (fail closed), 3 over ceiling (price), 4 timeout.
+Exit codes: 0 ok, 1 runtime error, 2 refused (fail closed, including a violated routing/ROI gate), 3 over ceiling (price), 4 timeout.
 Environment: GCP_PROJECT_ID, GCS_BUCKET, TPU_IAC_LEDGER, TPU_IAC_STATE_DIR, TPU_IAC_GCLOUD,
 TPU_IAC_PRICING (pricing file override), TPU_IAC_CREDIT_EXPIRY (optional ISO time; unset = no expiry clamp).
 """
@@ -861,6 +865,7 @@ def preflight_checks(
     clamp_wait: bool = False,
     smoke_cmd: Optional[str] = None,
     smoke_timeout: int = 300,
+    gate: Optional[Callable[[Optional[Decimal]], Tuple[List[Dict[str, str]], List[str], Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     errors: List[Dict[str, str]] = []
     warnings: List[str] = []
@@ -918,6 +923,11 @@ def preflight_checks(
                 warnings.append("no --ceiling-usd given: cost is not capped by a ceiling")
         except Refusal as exc:
             err(exc.reason, str(exc))
+    extra: Dict[str, Any] = {}
+    if gate is not None:
+        gate_errors, gate_warnings, extra = gate(quote["_exact"] if quote else None)
+        errors.extend(gate_errors)
+        warnings.extend(gate_warnings)
     if not errors and smoke_cmd:
         try:
             done = subprocess.run(shlex.split(smoke_cmd), capture_output=True, text=True, timeout=smoke_timeout)
@@ -925,7 +935,7 @@ def preflight_checks(
                 err("smoke_failed", "smoke command exited %d: %s" % (done.returncode, (done.stdout + done.stderr).strip()[-300:]))
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             err("smoke_failed", "smoke command could not complete: %s" % exc)
-    return {"ok": not errors, "errors": errors, "warnings": warnings, "cost": public_quote(quote) if quote else None, "_quote": quote}
+    return dict({"ok": not errors, "errors": errors, "warnings": warnings, "cost": public_quote(quote) if quote else None, "_quote": quote}, **extra)
 
 
 STARTUP_TEMPLATE = r'''#!/bin/bash
@@ -1464,7 +1474,15 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     else:
         spec = spec_from_args(args, pricing)
         clamp = True
-    report = preflight_checks(spec, pricing, now, expiry, clamp, args.smoke_cmd, args.smoke_timeout)
+    gate = None
+    if args.workload_pattern is not None or args.min_factory_roi is not None or args.expected_savings_usd is not None:
+        from tpu_iac import roi
+
+        def gate(cost_usd: Optional[Decimal]) -> Tuple[List[Dict[str, str]], List[str], Dict[str, Any]]:
+            return roi.preflight_gate(cost_usd, args.workload_pattern, args.has_cpu_comparator, args.allow_tpu_override,
+                                      args.min_factory_roi, args.expected_savings_usd)
+
+    report = preflight_checks(spec, pricing, now, expiry, clamp, args.smoke_cmd, args.smoke_timeout, gate)
     report["warnings"] = warnings + report["warnings"]
     return finish_preflight(report, args)
 
@@ -1590,8 +1608,89 @@ def cmd_ledger(args: argparse.Namespace) -> int:
     unobserved = sum(1 for r in rows if r.get("event") == "settled" and r.get("usage") == "unobserved")
     summary = {"path": str(ledger_path()), "records": len(rows), "reserved_usd": money(reserved), "actual_est_usd": money(actual),
                "open_reservations": len(open_reservations(rows)), "unobserved_usage": unobserved}
-    emit(args, summary, lambda s: "%(records)d records, reserved $%(reserved_usd).6f, actual est $%(actual_est_usd).6f, %(open_reservations)d open, %(unobserved_usage)d unobserved-usage (%(path)s)" % s)
+    from tpu_iac import roi
+
+    summary.update(roi.ledger_summary(rows))
+    emit(args, summary, lambda s: "%(records)d records, reserved $%(reserved_usd).6f, actual est $%(actual_est_usd).6f, %(open_reservations)d open, %(unobserved_usage)d unobserved-usage (%(path)s)" % s
+         + "".join(", %s=%s" % (k, s[k]) for k in ("failed_create_usd", "validated_improvements_per_usd", "invalid_ledger_fields") if k in s))
     return EXIT_OK
+
+
+def cmd_route(args: argparse.Namespace) -> int:
+    from tpu_iac import roi
+
+    try:
+        spec = roi.load_spec(args.spec) if args.spec is not None else {}
+        report = roi.route(
+            args.pattern if args.pattern is not None else spec.get("pattern"),
+            args.compile_share_est if args.compile_share_est is not None else spec.get("compile_share_est"),
+            args.has_cpu_comparator or spec.get("has_cpu_comparator", False),
+            args.allow_tpu_override or spec.get("allow_tpu_override", False),
+            args.strict or spec.get("strict", False),
+        )
+    except roi.RoiError as exc:
+        raise Refusal(str(exc), exc.reason)
+    emit(args, report, lambda r: "\n".join(
+        ["route %s: %s -> %s (%s)" % ("OK" if r["ok"] else "REFUSED", r["pattern"], r["placement"], r["reason"])]
+        + ["  refuse[%s]: %s" % (e["code"], e["message"]) for e in r["errors"]] + ["  warn: " + w for w in r["warnings"]]))
+    return EXIT_OK if report["ok"] else EXIT_REFUSED
+
+
+def cmd_roi(args: argparse.Namespace) -> int:
+    from tpu_iac import roi
+
+    priced = (args.accelerator, args.zone, args.ttl_min)
+    if sum((args.tpu_compute_usd is not None, any(v is not None for v in priced), args.ledger is not None)) != 1:
+        raise Refusal("give exactly one TPU compute source: --tpu-compute-usd, --accelerator/--zone/--ttl-min or --ledger", "compute_source")
+    compute: Any = args.tpu_compute_usd
+    source = "direct"
+    failed, improvements = args.failed_alloc_usd, args.validated_improvements
+    warnings: List[str] = []
+    try:
+        if any(v is not None for v in priced):
+            if not all(priced):
+                raise Refusal("--accelerator, --zone and --ttl-min are required together", "compute_source")
+            quote = price_quote(load_pricing(args.pricing), args.accelerator, args.zone, roi.number(args.ttl_min, "ttl-min"),
+                                allow_expensive=args.allow_expensive_zone)
+            compute, source = quote["_exact"], "pricing"
+        elif args.ledger is not None:
+            costs = roi.ledger_costs(roi.read_ledger_strict(args.ledger))
+            if not costs["compute_rows"]:
+                raise Refusal("--ledger has no reserved or settled rows: TPU compute cost is unknown", "bad_ledger")
+            compute, source = costs["tpu_compute_usd"], "ledger"
+            for label, key in (("open reservations", "open_reserved_usd"), ("unobserved runs", "unobserved_reserved_usd")):
+                if costs[key]:
+                    warnings.append("tpu compute includes $%.6f reserved for %s (upper bound)" % (costs[key], label))
+            if costs["failed_create_usd"] is not None:
+                if failed is None:
+                    failed = costs["failed_create_usd"]
+                else:
+                    warnings.append("--failed-alloc-usd overrides the ledger's failed_create_usd $%.6f" % costs["failed_create_usd"])
+            if improvements is None:
+                improvements = costs["validated_improvements"]
+        report = roi.evaluate(
+            compute, args.compile_overhead_usd, failed, args.eval_usd, args.verification_usd,
+            args.expected_savings_usd, args.decode_work_ratio, args.baseline_cost_per_1m_tokens, args.lifetime_tokens_millions,
+            improvements, args.trials_per_min, args.min_factory_roi, args.min_validated_per_usd,
+        )
+    except roi.RoiError as exc:
+        raise Refusal(str(exc), exc.reason)
+    report["tpu_compute_source"] = source
+    report["warnings"] = warnings + report["warnings"]
+
+    def show(value: Any) -> str:
+        return "n/a" if value is None else str(value)
+
+    emit(args, report, lambda r: "\n".join(
+        ["roi " + ("OK" if r["ok"] else "REFUSED"),
+         "  all-in offline cost: $%.6f (tpu %.6f [%s] + compile %.6f + failed alloc %.6f + eval %.6f + verification %.6f)" % (
+             r["all_in_offline_cost_usd"], r["tpu_compute_usd"], r["tpu_compute_source"], r["compile_overhead_usd"],
+             r["failed_alloc_usd"], r["eval_usd"], r["verification_usd"]),
+         "  factory ROI: %s (expected lifetime savings USD: %s)" % (show(r["factory_roi"]), show(r["expected_lifetime_inference_savings_usd"])),
+         "  search productivity (validated improvements per USD): " + show(r["search_productivity_per_usd"]),
+         "  secondary, non-gating: trials_per_min=" + show(r["secondary_non_gating"]["trials_per_min"])]
+        + ["  refuse[%s]: %s" % (e["code"], e["message"]) for e in r["violations"]] + ["  warn: " + w for w in r["warnings"]]))
+    return EXIT_OK if report["ok"] else EXIT_REFUSED
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1628,6 +1727,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_launch_args(p)
     p.add_argument("--gcloud-cmd")
     p.add_argument("--gcloud-cmd-file")
+    p.add_argument("--workload-pattern", help="refuse CPU/MLX workload patterns on TPU (see `route`)")
+    p.add_argument("--has-cpu-comparator", action="store_true")
+    p.add_argument("--allow-tpu-override", action="store_true")
+    p.add_argument("--min-factory-roi", help="refuse when expected savings / this launch's cost is lower")
+    p.add_argument("--expected-savings-usd")
     p.set_defaults(fn=cmd_preflight)
 
     for name, is_launch in (("plan", False), ("launch", True)):
@@ -1684,6 +1788,36 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ledger", help="spend ledger totals")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_ledger)
+
+    p = sub.add_parser("route", help="TPU / CPU / Apple Silicon MLX placement advice")
+    p.add_argument("--pattern", help="workload pattern, e.g. dense_matmul or lp_kkt_polish")
+    p.add_argument("--spec", help="JSON file or inline JSON object; CLI flags override it")
+    p.add_argument("--compile-share-est", help="estimated compile time / run time, 0..1 (warns above 0.35)")
+    p.add_argument("--has-cpu-comparator", action="store_true")
+    p.add_argument("--allow-tpu-override", action="store_true")
+    p.add_argument("--strict", action="store_true", help="exit 2 for a CPU/MLX pattern unless override AND comparator")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_route)
+
+    p = sub.add_parser("roi", help="Factory ROI and search productivity calculator and gate")
+    p.add_argument("--tpu-compute-usd")
+    p.add_argument("--accelerator", help="TPU type priced from pricing.json, e.g. v6e-8")
+    p.add_argument("--zone")
+    p.add_argument("--ttl-min")
+    p.add_argument("--allow-expensive-zone", action="store_true")
+    p.add_argument("--pricing")
+    p.add_argument("--ledger", help="JSONL spend ledger; every row in the file is counted")
+    for flag in ("--compile-overhead-usd", "--failed-alloc-usd", "--eval-usd", "--verification-usd", "--expected-savings-usd"):
+        p.add_argument(flag)
+    p.add_argument("--decode-work-ratio", help="optimized / baseline decode work (0.6 saves 40%%)")
+    p.add_argument("--baseline-cost-per-1m-tokens")
+    p.add_argument("--lifetime-tokens-millions")
+    p.add_argument("--validated-improvements")
+    p.add_argument("--trials-per-min", help="reported only; never gates")
+    p.add_argument("--min-factory-roi")
+    p.add_argument("--min-validated-per-usd")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_roi)
     return parser
 
 

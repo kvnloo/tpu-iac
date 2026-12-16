@@ -14,6 +14,7 @@ Fail-closed Cloud TPU Spot / Queued Resource IaC. Read `README.md` for usage.
 ## Layout
 
 - `src/tpu_iac/cli.py` engine and CLI; `pricing.json` rates and trap regions.
+- `src/tpu_iac/roi.py` workload routing and Factory ROI gate (pure functions, never imports `cli`).
 - `bin/tpu_exp_lib.sh` shell wrappers.
 - `blueprints/{terraform,skypilot,gke-lws}` generic, parameterized IaC (`Qwen/Qwen2.5-7B-Instruct` default).
 - `tests/` offline pytest suite plus blueprint-contract and hygiene tests.
