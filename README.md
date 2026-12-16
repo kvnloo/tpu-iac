@@ -1,0 +1,88 @@
+# tpu-iac
+
+Fail-closed Cloud TPU **Spot** and **Queued Resource** IaC. One pure-stdlib Python CLI (3.9+) that prices, launches, audits and tears down TPU experiments with live Billing Catalog pricing, a four-layer teardown, incremental GCS XLA caching, and ready-to-use Terraform / SkyPilot / GKE blueprints.
+
+```bash
+pip install -e .            # or: PYTHONPATH=src python3 -m tpu_iac ...
+export GCP_PROJECT_ID=my-project GCS_BUCKET=my-bucket     # nothing is hardcoded in the repo
+
+tpu-iac ladder --type v6e-8                                # cheapest safe zones first
+tpu-iac price  --type v6e-8 --zone us-south1-a --ttl-min 60 --transfer-gib 50 --ceiling-usd 5
+tpu-iac plan   --name exp1 --type v6e-8 --ttl-min 60 --payload-cmd 'python3 train.py'   # zero gcloud calls
+tpu-iac launch --name exp1 --type v6e-8 --ttl-min 60 --payload-cmd 'python3 train.py'
+tpu-iac audit-live --fail-on-violation
+```
+
+Prices live in `src/tpu_iac/pricing.json`, never in code. Run `tpu-iac refresh-pricing` to update them from the Cloud Billing Catalog (service `6F81-5844-456A`).
+
+## Guardrails (enforced, fail closed)
+
+- Spot only, `--internal-ips` only, `ttl-min` label in 1..240.
+- Unknown family, unknown region and known capacity/price trap regions are refused (exit 2). `--allow-expensive-zone` overrides a trap.
+- Cost is `rate x chips x ttl_min / 60 + transfer`, **uncapped**. A ceiling flags it (exit 3); the number is never clipped.
+- Default launch is a Queued Resource with `--valid-until-duration`. `--valid-until-time` is never emitted, and supplying both is refused (the gcloud `SetValidInterval` mutex).
+- `--smoke-cmd` runs locally before any cloud call; a non-zero exit is fatal and costs $0.
+- Optional credit expiry (below).
+
+Exit codes: 0 ok, 1 runtime error, 2 refused, 3 over ceiling, 4 timeout.
+
+### Optional credit expiry
+
+`credit_expiry` is `null` by default: no clamp. To enforce `queue_wait + ttl <= credit_expiry` (and clamp `--valid-until-duration`), set it any of three ways, highest precedence first:
+
+```bash
+tpu-iac plan ... --credit-expiry 2026-12-20T23:59:00Z
+export TPU_IAC_CREDIT_EXPIRY=2026-12-20T23:59:00Z
+# or set "credit_expiry" in your own pricing file: TPU_IAC_PRICING=/path/pricing.json (or --pricing)
+```
+
+Queue wait is clamped, never extended; a TTL that cannot fit is refused.
+
+## Commands
+
+```text
+price | ladder | refresh-pricing | preflight | plan | launch | poll | teardown | audit-live | ledger
+```
+
+`plan` and `launch --dry-run` print the exact create command, startup script path, queue wait and teardown command with zero gcloud calls. `--now` overrides the clock for dry runs only. Omit `--zone` to take the cheapest safe zone from the ladder. Shell wrappers (Bash 3.2): `source bin/tpu_exp_lib.sh` then `tpu_price`, `tpu_best_zone`, `tpu_launch`, `tpu_qr_poll`, `tpu_teardown`, `tpu_audit_live`.
+
+## Four-layer teardown
+
+1. **EXIT guard.** `launch` deletes the QR and VM if create or poll fails, times out, or is interrupted, then verifies with `describe`.
+2. **Detached watchdog.** A `start_new_session` process outlives the launcher, deletes at `queue wait + ttl + 5 min` (QR `--force`, then VM) and retries until NOT_FOUND. It needs **two consecutive NOT_FOUND** readings and never treats auth, network, quota or timeout errors as GONE.
+3. **Guest self-delete.** The startup script deletes its own QR (`--force`) then VM before the TTL, after a final XLA cache sync.
+4. **Guest halt.** `shutdown -h +TTL` is armed first in the startup script. A halted TPU VM still bills, which is why layers 1-3 delete.
+
+## Spend ledger
+
+Append-only JSONL at `~/.local/state/tpu-iac/spend_ledger.jsonl` (override: `TPU_IAC_LEDGER`), written under `flock`. Events: `reserved`, `ready`, `settled`, `teardown_unconfirmed`. A VM that ran is billed at least 60 s and never logged as $0.
+
+## XLA compilation cache
+
+The startup script exports `JAX_COMPILATION_CACHE_DIR=gs://<bucket>/xla-cache/<exp>/<type>/<jax_ver>` and runs a `gcloud storage rsync` every 300 s plus once at self-delete, so a preempted Spot VM keeps its compiled graphs. A guest `libtpu` preflight (`jax.devices()`) self-deletes the node if no TPU is visible.
+
+## Pricing traps (live Billing Catalog)
+
+Cheapest safe v6e Spot is `us-south1`; EU is about 3.88x for v6e and `us-south1` is about 2.20x for v5e. The bundled ladders only walk safe zones; `audit-live` flags trap regions, external IPs, missing `ttl-min` labels and non-spot VMs.
+
+## Blueprints
+
+| Path | What |
+|---|---|
+| `blueprints/terraform` | `provisioning_mode = "queued"` (default): a `terraform_data` plan that enforces preconditions and emits the exact Spot `gcloud ... queued-resources create` command (the `google_tpu_v2_queued_resource` schema lacks spot, labels, metadata and queueing policy). `"vm"`: Spot `google_tpu_v2_vm`, internal IPs, trap-region and v5e-in-us-east1-d preconditions. |
+| `blueprints/skypilot` | vLLM-TPU v6e Spot across us-south1-a, us-east1-d, us-central1-a with a persistent `VLLM_XLA_CACHE_PATH`. |
+| `blueprints/gke-lws` | GKE `LeaderWorkerSet` (`leaderworkerset.x-k8s.io/v1`) plus a Cluster Toolkit blueprint (`ct6e-standard-4t`, `enable_queued_provisioning: true`). |
+
+All blueprints serve `Qwen/Qwen2.5-7B-Instruct` by default; override with `model_name` / `MODEL_NAME`.
+
+## Tests
+
+```bash
+pip install pytest && pytest -q
+```
+
+Everything runs offline with a stub `gcloud` and a fake clock: no cloud calls, $0 spend.
+
+## License
+
+MIT

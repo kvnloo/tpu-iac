@@ -1,0 +1,36 @@
+# Part of tpu-iac blueprints. Generic and parameterized: no project, bucket or personal IDs live here.
+
+output "provisioning_mode" {
+  value = var.provisioning_mode
+}
+
+output "queued_resource_id" {
+  value = local.is_queued ? local.qr_id : null
+}
+
+output "queued_create_command" {
+  description = "Exact Spot Queued Resource create command (queued mode only; null in vm mode)."
+  value       = try(terraform_data.tpu_iac_queued_plan[0].input.create_command, null)
+}
+
+output "node_id" {
+  value = try(google_tpu_v2_vm.tpu_iac[0].name, var.node_id)
+}
+
+output "zone" {
+  value = var.zone
+}
+
+output "xla_cache_uri" {
+  description = "Persistent XLA compile cache location (empty = VM-local cache that dies with the TPU)."
+  value       = var.xla_cache_uri
+}
+
+output "ssh_tunnel_command" {
+  description = "Loopback-only access to the engine (127.0.0.1:18000 -> TPU 127.0.0.1:8000)."
+  value       = "gcloud compute tpus tpu-vm ssh ${var.node_id} --project=${var.project_id} --zone=${var.zone} --internal-ip --quiet -- -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -fNL 127.0.0.1:18000:127.0.0.1:8000"
+}
+
+output "teardown_command" {
+  value = local.is_queued ? "gcloud compute tpus queued-resources delete ${local.qr_id} --project=${var.project_id} --zone=${var.zone} --force --quiet" : "gcloud compute tpus tpu-vm delete ${var.node_id} --project=${var.project_id} --zone=${var.zone} --quiet"
+}

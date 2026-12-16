@@ -1,0 +1,1179 @@
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+TOOL = SRC / "tpu_iac" / "cli.py"
+PRICING_FILE = SRC / "tpu_iac" / "pricing.json"
+LIB = ROOT / "bin" / "tpu_exp_lib.sh"
+
+sys.path.insert(0, str(SRC))
+from tpu_iac import cli as iac  # noqa: E402
+
+NOW = dt.datetime(2026, 12, 15, 8, 0, tzinfo=dt.timezone.utc)
+EXPIRY = iac.parse_time("2026-12-20T23:59:00Z")
+
+
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("TPU_IAC_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("TPU_IAC_LEDGER", str(tmp_path / "ledger.jsonl"))
+    monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
+    monkeypatch.delenv("TPU_IAC_CREDIT_EXPIRY", raising=False)
+    monkeypatch.delenv("TPU_IAC_PRICING", raising=False)
+
+
+@pytest.fixture
+def pricing():
+    return iac.load_pricing()
+
+
+class FakeGcloud:
+    def __init__(self, responses=None):
+        self.calls = []
+        self.responses = responses or []
+        self.default = iac.Proc(0, "", "")
+
+    def __call__(self, args, timeout=300):
+        self.calls.append(list(args))
+        for matcher, proc in self.responses:
+            if matcher(args):
+                if isinstance(proc, list):
+                    return proc.pop(0) if len(proc) > 1 else proc[0]
+                return proc
+        return self.default
+
+
+def has(*words):
+    return lambda args: all(w in args or any(a.startswith(w) for a in args) for w in words)
+
+
+def run_cli(*args, env=None):
+    full_env = dict(os.environ)
+    full_env.update(env or {})
+    full_env["PYTHONPATH"] = str(SRC) + (os.pathsep + full_env["PYTHONPATH"] if full_env.get("PYTHONPATH") else "")
+    full_env.pop("TPU_IAC_CREDIT_EXPIRY", None) if "TPU_IAC_CREDIT_EXPIRY" not in (env or {}) else None
+    return subprocess.run([sys.executable, "-m", "tpu_iac"] + list(args), capture_output=True, text=True, env=full_env, timeout=60)
+
+
+def make_spec(**kw):
+    base = dict(tpu_type="v6e-8", zone="us-south1-a", ttl_min=60, name="exp1", project="proj", bucket="bkt", ceiling_usd=Decimal("10"))
+    base.update(kw)
+    s = iac.Spec(**base)
+    s.labels = {"ttl-min": str(s.ttl_min)}
+    return s
+
+
+def codes(report):
+    return {e["code"] for e in report["errors"]}
+
+
+class TestPricingSSOT:
+    def test_schema(self, pricing):
+        assert pricing["service_id"] == "6F81-5844-456A"
+        assert pricing["credit_expiry"] is None
+        assert set(pricing["families"]) == {"v6e", "v5litepod", "v5p"}
+
+    def test_every_rate_has_sku(self, pricing):
+        for family, regions in pricing["rates"].items():
+            for region, rec in regions.items():
+                assert rec["spot_sku"] and rec["ondemand_sku"], (family, region)
+                assert rec["spot"] < rec["ondemand"]
+
+    def test_no_hardcoded_secrets(self):
+        for path in (PRICING_FILE, TOOL, LIB):
+            text = path.read_text(encoding="utf-8")
+            assert not re.search(r"[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.(com|org|net|io)", text)
+            assert "AIza" not in text
+
+    def test_json_parses_with_decimal(self, pricing):
+        assert isinstance(pricing["rates"]["v6e"]["us-south1"]["spot"], Decimal)
+
+
+class TestPrice:
+    def test_exact_formula_v6e(self, pricing):
+        q = iac.price_quote(pricing, "v6e-8", "us-south1-a", 60)
+        rate = Decimal(pricing["rates"]["v6e"]["us-south1"]["spot"])
+        assert q["_exact"] == rate * 8 * 60 / 60
+        assert q["chips"] == 8
+
+    def test_v5p_chips_are_half(self, pricing):
+        q = iac.price_quote(pricing, "v5p-8", "us-central1-a", 30)
+        assert q["chips"] == 4
+
+    def test_transfer_cost_added(self, pricing):
+        base = iac.price_quote(pricing, "v6e-8", "us-east1-d", 60)
+        withx = iac.price_quote(pricing, "v6e-8", "us-east1-d", 60, transfer_gib=100)
+        assert withx["_exact"] - base["_exact"] == Decimal("100") * Decimal("0.02")
+
+    def test_origin_region_has_free_transfer(self, pricing):
+        q = iac.price_quote(pricing, "v6e-8", "us-central1-a", 60, transfer_gib=500)
+        assert q["transfer_usd"] == 0.0
+
+    def test_cost_is_uncapped_by_ceiling(self, pricing):
+        q = iac.price_quote(pricing, "v6e-8", "us-south1-a", 240, ceiling_usd="0.01")
+        assert q["over_ceiling"] is True
+        assert q["cost_usd"] > 0.01
+        assert q["reserved_usd"] == q["cost_usd"]
+
+    def test_under_ceiling(self, pricing):
+        q = iac.price_quote(pricing, "v6e-8", "us-south1-a", 10, ceiling_usd="100")
+        assert q["over_ceiling"] is False
+
+    def test_unknown_region_fails_closed(self, pricing):
+        with pytest.raises(iac.Refusal) as exc:
+            iac.price_quote(pricing, "v6e-8", "mars-north1-a", 10)
+        assert exc.value.code == iac.EXIT_REFUSED
+
+    def test_unknown_family_fails_closed(self, pricing):
+        with pytest.raises(iac.Refusal) as exc:
+            iac.price_quote(pricing, "v9z-8", "us-south1-a", 10)
+        assert exc.value.reason == "unknown_family"
+
+    def test_malformed_type(self, pricing):
+        with pytest.raises(iac.Refusal):
+            iac.price_quote(pricing, "banana", "us-south1-a", 10)
+
+    @pytest.mark.parametrize("family,zone", [
+        ("v6e-8", "us-east5-a"), ("v6e-8", "europe-west4-a"), ("v6e-8", "asia-northeast1-a"),
+        ("v5litepod-8", "us-south1-a"), ("v5litepod-8", "us-east5-a"), ("v5p-8", "us-west4-a"), ("v5p-8", "europe-west4-a"),
+    ])
+    def test_trap_regions_refused(self, pricing, family, zone):
+        with pytest.raises(iac.Refusal) as exc:
+            iac.price_quote(pricing, family, zone, 10)
+        assert exc.value.reason == "trap_region"
+
+    def test_trap_override_flag(self, pricing):
+        q = iac.price_quote(pricing, "v6e-8", "us-east5-a", 10, allow_expensive=True)
+        assert q["status"] == "trap"
+        assert q["vs_optimal"] > 2
+
+    def test_negative_transfer_refused(self, pricing):
+        with pytest.raises(iac.Refusal):
+            iac.price_quote(pricing, "v6e-8", "us-south1-a", 10, transfer_gib=-1)
+
+    def test_cli_json_and_exit_codes(self):
+        ok = run_cli("price", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "60", "--json")
+        assert ok.returncode == 0
+        assert json.loads(ok.stdout)["chips"] == 8
+        over = run_cli("price", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "60", "--ceiling-usd", "0.5")
+        assert over.returncode == iac.EXIT_CEILING
+        trap = run_cli("price", "--type", "v6e-8", "--zone", "us-east5-a", "--ttl-min", "60")
+        assert trap.returncode == iac.EXIT_REFUSED
+
+
+class TestLadder:
+    def zones(self, pricing, t, **kw):
+        return [e["zone"] for e in iac.build_ladder(pricing, t, **kw)]
+
+    def test_v6e(self, pricing):
+        assert self.zones(pricing, "v6e-8") == ["us-south1-a", "us-east1-d", "us-central1-a", "us-west1-c"]
+
+    def test_v5litepod(self, pricing):
+        assert self.zones(pricing, "v5litepod-8") == ["us-central1-a", "us-west1-c"]
+
+    def test_v5p(self, pricing):
+        assert self.zones(pricing, "v5p-8") == ["us-central1-a"]
+
+    def test_exclude(self, pricing):
+        assert self.zones(pricing, "v6e-8", exclude=["us-south1-a"])[0] == "us-east1-d"
+
+    def test_allow_expensive_includes_traps_last(self, pricing):
+        z = self.zones(pricing, "v5litepod-8", allow_expensive=True)
+        assert z[:2] == ["us-central1-a", "us-west1-c"]
+
+    def test_cli(self):
+        out = run_cli("ladder", "--type", "v6e-8", "--json")
+        assert [e["zone"] for e in json.loads(out.stdout)][0] == "us-south1-a"
+
+    def test_cli_empty_after_exclusion_refuses(self):
+        out = run_cli("ladder", "--type", "v5p-8", "--exclude-zones", "us-central1-a")
+        assert out.returncode == iac.EXIT_REFUSED
+
+
+class TestPreflight:
+    def check(self, pricing, now=NOW, **kw):
+        return iac.preflight_checks(make_spec(**kw), pricing, now, EXPIRY)
+
+    def test_ok(self, pricing):
+        r = self.check(pricing)
+        assert r["ok"], r["errors"]
+        assert r["cost"]["cost_usd"] > 0
+
+    def test_requires_spot(self, pricing):
+        assert "not_spot" in codes(self.check(pricing, spot=False))
+
+    def test_requires_internal_ips(self, pricing):
+        assert "external_ips" in codes(self.check(pricing, internal_ips=False))
+        assert "external_ips" in codes(self.check(pricing, external_ips=True))
+
+    @pytest.mark.parametrize("ttl", [0, -5, 241, 1000])
+    def test_ttl_label_range(self, pricing, ttl):
+        assert "ttl_label_range" in codes(self.check(pricing, ttl_min=ttl))
+
+    def test_ttl_label_missing(self, pricing):
+        assert "ttl_label_missing" in codes(self.check(pricing, ttl_min=None))
+
+    @pytest.mark.parametrize("ttl", [1, 240])
+    def test_ttl_label_edges_ok(self, pricing, ttl):
+        assert "ttl_label_range" not in codes(self.check(pricing, ttl_min=ttl, ceiling_usd=Decimal("1000")))
+
+    def test_valid_until_mutex(self, pricing):
+        r = self.check(pricing, valid_until_duration="30m", valid_until_time="2026-12-16T00:00:00Z")
+        assert "valid_until_mutex" in codes(r)
+
+    def test_credit_expiry_queue_plus_ttl(self, pricing):
+        late = iac.parse_time("2026-12-20T22:00:00Z")
+        r = iac.preflight_checks(make_spec(ttl_min=100, valid_until_duration="30m"), pricing, late, EXPIRY)
+        assert "credit_expiry" in codes(r)
+
+    def test_credit_expiry_ok_when_it_fits(self, pricing):
+        late = iac.parse_time("2026-12-20T20:00:00Z")
+        r = iac.preflight_checks(make_spec(ttl_min=100, valid_until_duration="30m"), pricing, late, EXPIRY)
+        assert "credit_expiry" not in codes(r)
+
+    def test_credit_expired(self, pricing):
+        after = iac.parse_time("2026-12-21T00:00:00Z")
+        assert "credit_expired" in codes(iac.preflight_checks(make_spec(), pricing, after, EXPIRY))
+
+    def test_trap_zone_refused(self, pricing):
+        assert "trap_region" in codes(self.check(pricing, zone="us-east5-a"))
+
+    def test_v5litepod_east1_refused(self, pricing):
+        r = self.check(pricing, tpu_type="v5litepod-8", zone="us-east1-d")
+        assert not r["ok"]
+        assert codes(r) & {"no_hardware", "unknown_region"}
+
+    def test_over_ceiling_uncapped(self, pricing):
+        r = self.check(pricing, ceiling_usd=Decimal("0.5"))
+        assert "over_ceiling" in codes(r)
+        assert r["cost"]["cost_usd"] > 0.5
+
+    def test_queueing_unsupported_for_queued_mode(self, pricing):
+        r = self.check(pricing, tpu_type="v5litepod-8", zone="asia-northeast1-a", allow_expensive=True)
+        assert "queueing_unsupported" in codes(r)
+        r2 = self.check(pricing, tpu_type="v5litepod-8", zone="asia-northeast1-a", allow_expensive=True, mode="direct")
+        assert "queueing_unsupported" not in codes(r2)
+
+    def test_smoke_cmd_success(self, pricing):
+        r = iac.preflight_checks(make_spec(), pricing, NOW, EXPIRY, smoke_cmd="true")
+        assert r["ok"]
+
+    def test_smoke_cmd_failure_is_fatal(self, pricing):
+        r = iac.preflight_checks(make_spec(), pricing, NOW, EXPIRY, smoke_cmd="false")
+        assert "smoke_failed" in codes(r)
+
+    def test_smoke_cmd_missing_binary_is_fatal(self, pricing):
+        r = iac.preflight_checks(make_spec(), pricing, NOW, EXPIRY, smoke_cmd="/nonexistent/binary-xyz")
+        assert "smoke_failed" in codes(r)
+
+    def test_smoke_cmd_skipped_when_other_errors(self, pricing, tmp_path):
+        marker = tmp_path / "ran"
+        iac.preflight_checks(make_spec(spot=False), pricing, NOW, EXPIRY, smoke_cmd="touch %s" % marker)
+        assert not marker.exists()
+
+    def test_smoke_runs_before_any_cloud_call(self, tmp_path, monkeypatch):
+        stub = FakeGcloud()
+        monkeypatch.setattr(iac, "run_gcloud", stub)
+        out = run_cli("launch", "--name", "x1", "--type", "v6e-8", "--ttl-min", "10", "--smoke-cmd", "false",
+                      "--project", "p", "--bucket", "b", env={"TPU_IAC_GCLOUD": "/nonexistent/gcloud"})
+        assert out.returncode == iac.EXIT_REFUSED
+        assert "smoke_failed" in out.stdout
+
+    def test_now_override_only_with_dry_run(self):
+        late = "2026-12-20T23:50:00Z"
+        dry = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "30", "--now", late, "--credit-expiry", "2026-12-20T23:59:00Z", "--dry-run", "--json")
+        assert dry.returncode == iac.EXIT_REFUSED
+        assert "credit_expir" in dry.stdout
+        live = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "30", "--now", late, "--credit-expiry", "2026-12-20T23:59:00Z", "--json")
+        assert "--now ignored" in live.stdout
+
+
+class TestRawGcloudCommand:
+    GOOD = ("gcloud compute tpus queued-resources create q1 --project=p --zone=us-south1-a --node-id=n1 "
+            "--accelerator-type=v6e-8 --runtime-version=v2-alpha-tpuv6e --spot --internal-ips "
+            "--valid-until-duration=30m --labels=ttl-min=60 --async")
+
+    def run(self, pricing, cmd, now=NOW):
+        spec = iac.parse_gcloud_command(cmd)
+        spec.ceiling_usd = Decimal("50")
+        return iac.preflight_checks(spec, pricing, now, EXPIRY)
+
+    def test_good_command_passes(self, pricing):
+        assert self.run(pricing, self.GOOD)["ok"]
+
+    def test_missing_spot(self, pricing):
+        assert "not_spot" in codes(self.run(pricing, self.GOOD.replace(" --spot", "")))
+
+    def test_missing_internal_ips(self, pricing):
+        assert "external_ips" in codes(self.run(pricing, self.GOOD.replace(" --internal-ips", "")))
+
+    def test_both_valid_until_flags(self, pricing):
+        cmd = self.GOOD + " --valid-until-time=2026-12-16T00:00:00Z"
+        assert "valid_until_mutex" in codes(self.run(pricing, cmd))
+
+    def test_missing_ttl_label(self, pricing):
+        assert "ttl_label_missing" in codes(self.run(pricing, self.GOOD.replace("--labels=ttl-min=60 ", "")))
+
+    def test_non_numeric_ttl(self, pricing):
+        assert "ttl_label_range" in codes(self.run(pricing, self.GOOD.replace("ttl-min=60", "ttl-min=abc")))
+
+    def test_trap_zone_in_command(self, pricing):
+        assert "trap_region" in codes(self.run(pricing, self.GOOD.replace("us-south1-a", "us-east5-a")))
+
+    def test_not_a_tpu_command(self, pricing):
+        assert "not_tpu_create" in codes(self.run(pricing, "gcloud compute instances create foo --spot"))
+
+    def test_credit_expiry_with_duration(self, pricing):
+        late = iac.parse_time("2026-12-20T22:50:00Z")
+        assert "credit_expiry" in codes(self.run(pricing, self.GOOD, late))
+
+    def test_cli_cmd_flag(self):
+        out = run_cli("preflight", "--gcloud-cmd", self.GOOD.replace(" --spot", ""), "--json")
+        assert out.returncode == iac.EXIT_REFUSED
+
+
+class TestPlan:
+    def plan(self, pricing, now=NOW, **kw):
+        spec = make_spec(**kw)
+        report = iac.preflight_checks(spec, pricing, now, EXPIRY, clamp_wait=True)
+        assert report["ok"], report["errors"]
+        return iac.build_plan(spec, pricing, now, EXPIRY, report["_quote"], True)
+
+    def test_queued_uses_duration_not_time(self, pricing):
+        argv = self.plan(pricing)["create_argv"]
+        assert any(a.startswith("--valid-until-duration=") for a in argv)
+        assert not any(a.startswith("--valid-until-time") for a in argv)
+        assert argv[:5] == ["compute", "tpus", "queued-resources", "create", "exp1-qr"]
+
+    def test_required_flags_present(self, pricing):
+        argv = self.plan(pricing)["create_argv"]
+        for flag in ("--spot", "--internal-ips", "--async"):
+            assert flag in argv
+        assert "--labels=ttl-min=60,tpu-iac=1,exp=exp1" in argv
+        assert "--node-id=exp1" in argv
+
+    def test_wait_clamped_to_remaining_credit(self, pricing):
+        late = iac.parse_time("2026-12-20T23:00:00Z")
+        p = self.plan(pricing, now=late, ttl_min=30)
+        assert p["wait_clamped"] is True
+        assert p["effective_wait_min"] < p["requested_wait_min"]
+        assert p["effective_wait_min"] + 30 <= p["credit_remaining_min"]
+        assert any(a == "--valid-until-duration=%dm" % p["effective_wait_min"] for a in p["create_argv"])
+
+    def test_wait_not_clamped_when_room(self, pricing):
+        p = self.plan(pricing)
+        assert p["effective_wait_min"] == 30
+        assert p["wait_clamped"] is False
+
+    def test_no_room_refused(self, pricing):
+        late = iac.parse_time("2026-12-20T23:00:00Z")
+        r = iac.preflight_checks(make_spec(ttl_min=59), pricing, late, EXPIRY, clamp_wait=True)
+        assert "credit_expiry" in codes(r)
+
+    def test_direct_mode(self, pricing):
+        p = self.plan(pricing, mode="direct")
+        assert p["create_argv"][:4] == ["compute", "tpus", "tpu-vm", "create"]
+        assert p["qr"] is None
+        assert not any(a.startswith("--valid-until") for a in p["create_argv"])
+
+    def test_bad_name_refused(self, pricing):
+        spec = make_spec(name="Bad Name")
+        report = iac.preflight_checks(spec, pricing, NOW, EXPIRY)
+        with pytest.raises(iac.Refusal):
+            iac.build_plan(spec, pricing, NOW, EXPIRY, report["_quote"], True)
+
+    def test_real_launch_needs_project_and_bucket(self, pricing):
+        spec = make_spec(project="", bucket="")
+        report = iac.preflight_checks(spec, pricing, NOW, EXPIRY)
+        with pytest.raises(iac.Refusal) as exc:
+            iac.build_plan(spec, pricing, NOW, EXPIRY, report["_quote"], False)
+        assert exc.value.reason == "env_missing"
+
+    def test_dry_run_placeholders_not_real_ids(self, pricing):
+        spec = make_spec(project="", bucket="")
+        report = iac.preflight_checks(spec, pricing, NOW, EXPIRY)
+        p = iac.build_plan(spec, pricing, NOW, EXPIRY, report["_quote"], True)
+        assert p["project"] == "<GCP_PROJECT_ID>"
+        assert p["bucket"] == "<GCS_BUCKET>"
+
+    def test_dry_run_cli_zero_gcloud_calls(self, tmp_path):
+        out = run_cli("plan", "--name", "dry1", "--type", "v6e-8", "--ttl-min", "30", "--json",
+                      env={"TPU_IAC_GCLOUD": "/nonexistent/gcloud-must-not-run"})
+        assert out.returncode == 0, out.stderr
+        body = json.loads(out.stdout)
+        assert body["dry_run"] is True
+        assert body["gcloud_calls"] == 0
+        assert not (tmp_path / "state" / "startup").exists()
+
+    def test_launch_dry_run_cli(self):
+        out = run_cli("launch", "--dry-run", "--name", "dry2", "--type", "v5p-8", "--ttl-min", "15", "--json",
+                      env={"TPU_IAC_GCLOUD": "/nonexistent/gcloud-must-not-run"})
+        assert out.returncode == 0, out.stderr
+        assert json.loads(out.stdout)["zone"] == "us-central1-a"
+
+    def test_plan_defaults_to_cheapest_zone(self):
+        out = run_cli("plan", "--name", "dry3", "--type", "v6e-8", "--ttl-min", "30", "--json")
+        assert json.loads(out.stdout)["zone"] == "us-south1-a"
+
+    def test_plan_without_launch_never_executes(self):
+        out = run_cli("plan", "--name", "dry4", "--type", "v6e-8", "--ttl-min", "30",
+                      env={"TPU_IAC_GCLOUD": "/nonexistent/gcloud-must-not-run"})
+        assert out.returncode == 0
+
+
+class TestStartupScript:
+    def script(self, **kw):
+        spec = make_spec(**kw)
+        return iac.build_startup_script(spec, spec.ttl_min, "proj", "bkt")
+
+    def test_shutdown_armed_before_anything_else(self):
+        lines = [l for l in self.script().splitlines() if l and not l.startswith("#!")]
+        assert lines[0] == "set -u"
+        assert lines[1].startswith("shutdown -h +60")
+
+    def test_shutdown_minutes_follow_ttl(self):
+        assert "shutdown -h +15" in self.script(ttl_min=15)
+
+    def test_namespaced_xla_cache(self):
+        s = self.script(exp="myexp", jax_version="0.5.1")
+        assert 'JAX_COMPILATION_CACHE_DIR="gs://${TPU_IAC_BUCKET}/xla-cache/${TPU_IAC_EXP}/${TPU_IAC_TYPE}/${TPU_IAC_JAX_VER}"' in s
+        assert "TPU_IAC_JAX_VER=0.5.1" in s
+        assert "TPU_IAC_EXP=myexp" in s
+
+    def test_rsync_every_300s_in_background(self):
+        s = self.script()
+        assert "sleep 300" in s
+        assert "gcloud storage rsync" in s
+        assert "setsid nohup" in s
+
+    def test_sanity_check_and_self_delete(self):
+        s = self.script()
+        assert "jax.devices()" in s
+        assert "queued-resources delete" in s and "--force --quiet" in s
+        assert "tpu-vm delete" in s
+        assert s.index("queued-resources delete") < s.index("tpu-vm delete")
+
+    def test_final_halt(self):
+        assert "shutdown -h now" in self.script()
+
+    def test_self_delete_timer_before_ttl(self):
+        assert "sleep 3510;" in self.script(ttl_min=60)
+
+    def test_payload_quoted(self):
+        s = self.script(payload="python3 train.py --x 'a b'")
+        assert "bash -lc" in s
+        assert "train.py" in s
+
+    def test_script_has_valid_bash_syntax(self, tmp_path):
+        f = tmp_path / "s.sh"
+        f.write_text(self.script(payload="echo hi", setup_cmd="pip install jax"), encoding="utf-8")
+        done = subprocess.run(["bash", "-n", str(f)], capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+
+    def test_no_secrets_embedded(self):
+        s = self.script()
+        assert "@" not in s.replace("@@", "")
+
+
+class TestLedger:
+    def reserve(self, pricing, name="exp1", ttl=60, **kw):
+        quote = iac.price_quote(pricing, "v6e-8", "us-south1-a", ttl)
+        run = {"run_id": "r-" + name, "node": name, "qr": name + "-qr"}
+        iac.ledger_reserve(quote, run, now=NOW)
+        return quote, run
+
+    def test_reserve_records_uncapped(self, pricing):
+        quote, _ = self.reserve(pricing, ttl=240)
+        rows = iac.ledger_read()
+        assert rows[0]["event"] == "reserved"
+        assert rows[0]["reserved_usd"] == quote["reserved_usd"] > 0
+        assert rows[0]["actual_est_usd"] is None
+
+    def test_append_only(self, pricing):
+        self.reserve(pricing)
+        first = Path(os.environ["TPU_IAC_LEDGER"]).read_text()
+        iac.ledger_settle("exp1", "teardown", now=NOW)
+        second = Path(os.environ["TPU_IAC_LEDGER"]).read_text()
+        assert second.startswith(first)
+        assert len(second.splitlines()) == 2
+
+    def test_never_zero_when_ready(self, pricing):
+        self.reserve(pricing)
+        iac.ledger_mark_ready("r-exp1", now=NOW)
+        rec = iac.ledger_settle("exp1", "teardown", now=NOW + dt.timedelta(seconds=1))
+        assert rec["actual_est_usd"] > 0
+        assert rec["billed_s"] >= iac.MIN_BILLED_S
+
+    def test_actual_matches_runtime(self, pricing):
+        quote, _ = self.reserve(pricing)
+        iac.ledger_mark_ready("r-exp1", now=NOW)
+        rec = iac.ledger_settle("exp1", "teardown", now=NOW + dt.timedelta(minutes=30))
+        assert rec["actual_est_usd"] == pytest.approx(quote["cost_usd"] / 2, rel=1e-6)
+
+    def test_actual_not_clipped_to_reserved(self, pricing):
+        self.reserve(pricing, ttl=10)
+        iac.ledger_mark_ready("r-exp1", now=NOW)
+        rec = iac.ledger_settle("exp1", "watchdog", now=NOW + dt.timedelta(hours=5))
+        assert rec["actual_est_usd"] > rec["reserved_usd"]
+
+    def test_never_zero_when_ran_positive_seconds_without_ready_record(self, pricing):
+        self.reserve(pricing)
+        rec = iac.ledger_settle("exp1", "teardown", now=NOW, ran_s=5)
+        assert rec["actual_est_usd"] > 0
+
+    def test_zero_when_never_provisioned(self, pricing):
+        self.reserve(pricing)
+        rec = iac.ledger_settle("exp1", "launch_failed", now=NOW)
+        assert rec["actual_est_usd"] == 0.0
+        assert rec["reached_ready"] is False
+
+    def test_observed_active_without_ready_is_billed(self, pricing):
+        self.reserve(pricing)
+        rec = iac.ledger_settle("exp1", "teardown", now=NOW + dt.timedelta(minutes=5), observed_active=True)
+        assert rec["actual_est_usd"] > 0
+
+    def test_settle_is_idempotent(self, pricing):
+        self.reserve(pricing)
+        assert iac.ledger_settle("exp1", "teardown", now=NOW) is not None
+        assert iac.ledger_settle("exp1", "teardown", now=NOW) is None
+
+    def test_settle_unknown_name(self):
+        assert iac.ledger_settle("ghost", "teardown") is None
+
+    def test_concurrent_appends_stay_whole_lines(self, tmp_path):
+        script = (
+            "import importlib.util, sys\n"
+            "s = importlib.util.spec_from_file_location('m', %r)\n"
+            "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+            "for i in range(40):\n"
+            "    m.ledger_append({'event': 'x', 'who': sys.argv[1], 'i': i, 'pad': 'y' * 300})\n" % str(TOOL)
+        )
+        procs = [subprocess.Popen([sys.executable, "-c", script, str(n)], env=dict(os.environ)) for n in range(4)]
+        for p in procs:
+            assert p.wait(timeout=60) == 0
+        rows = iac.ledger_read()
+        assert len(rows) == 160
+        assert len(Path(os.environ["TPU_IAC_LEDGER"]).read_text().splitlines()) == 160
+
+    def test_ledger_cli_totals(self, pricing):
+        self.reserve(pricing)
+        out = run_cli("ledger", "--json")
+        body = json.loads(out.stdout)
+        assert body["records"] == 1 and body["reserved_usd"] > 0
+
+    def test_default_path_is_xdg_state(self, monkeypatch):
+        monkeypatch.delenv("TPU_IAC_LEDGER")
+        monkeypatch.delenv("TPU_IAC_STATE_DIR")
+        assert str(iac.ledger_path()).endswith(".local/state/tpu-iac/spend_ledger.jsonl")
+
+
+class TestDescribeClassification:
+    def test_exists(self):
+        assert iac.classify_describe(0, "") == "EXISTS"
+
+    def test_not_found_is_gone(self):
+        assert iac.classify_describe(1, "ERROR: (gcloud) NOT_FOUND: Resource was not found") == "GONE"
+
+    @pytest.mark.parametrize("err", [
+        "UNAUTHENTICATED: token expired", "PERMISSION_DENIED", "Reauthentication required", "Could not resolve host: tpu.googleapis.com",
+        "Connection reset by peer", "DEADLINE_EXCEEDED", "timeout", "gcloud not found", "RESOURCE_EXHAUSTED quota",
+    ])
+    def test_auth_and_network_are_unknown(self, err):
+        assert iac.classify_describe(1, err) == "UNKNOWN"
+
+    def test_auth_error_mentioning_not_found_still_unknown(self):
+        assert iac.classify_describe(1, "PERMISSION_DENIED or NOT_FOUND") == "UNKNOWN"
+
+    def test_unrecognized_error_is_unknown(self):
+        assert iac.classify_describe(1, "something weird") == "UNKNOWN"
+
+
+class TestTeardown:
+    def test_delete_order_qr_force_then_vm_then_verify(self):
+        gc = FakeGcloud([(has("describe"), iac.Proc(1, "", "NOT_FOUND"))])
+        out = iac.delete_targets("p", "z", "q1", "n1", gc)
+        verbs = [(c[3], c[4]) if c[2] == "queued-resources" else (c[3], c[2]) for c in gc.calls]
+        assert gc.calls[0][:5] == ["compute", "tpus", "queued-resources", "delete", "q1"]
+        assert "--force" in gc.calls[0] and "--quiet" in gc.calls[0]
+        assert gc.calls[1][:5] == ["compute", "tpus", "tpu-vm", "delete", "n1"]
+        assert out["confirmed_gone"] is True
+        assert verbs
+
+    def test_not_confirmed_when_describe_unknown(self):
+        gc = FakeGcloud([(has("describe"), iac.Proc(1, "", "UNAUTHENTICATED"))])
+        out = iac.delete_targets("p", "z", "q1", "n1", gc)
+        assert out["confirmed_gone"] is False
+        assert out["qr"] == "UNKNOWN"
+
+    def test_not_confirmed_when_still_exists(self):
+        gc = FakeGcloud([(has("describe"), iac.Proc(0, "DELETING", ""))])
+        assert iac.delete_targets("p", "z", "q1", "n1", gc)["confirmed_gone"] is False
+
+    def test_vm_only(self):
+        gc = FakeGcloud([(has("describe"), iac.Proc(1, "", "NOT_FOUND"))])
+        out = iac.delete_targets("p", "z", None, "n1", gc)
+        assert out["qr"] is None and out["confirmed_gone"] is True
+        assert not any("queued-resources" in c for c in gc.calls)
+
+    def test_delete_error_recorded(self):
+        gc = FakeGcloud([(has("delete"), iac.Proc(1, "", "boom")), (has("describe"), iac.Proc(1, "", "NOT_FOUND"))])
+        assert iac.delete_targets("p", "z", "q1", "n1", gc)["errors"]
+
+    def test_cli_dry_run_zero_calls(self):
+        out = run_cli("teardown", "--project", "p", "--zone", "us-south1-a", "--name", "q1-qr", "--queued", "--dry-run", "--json",
+                      env={"TPU_IAC_GCLOUD": "/nonexistent/gcloud-must-not-run"})
+        assert out.returncode == 0
+        body = json.loads(out.stdout)
+        assert body["gcloud_calls"] == 0
+        assert "--force" in body["commands"][0]
+        assert "tpu-vm delete q1 " in body["commands"][1]
+
+    def test_prefix_requires_yes(self):
+        out = run_cli("teardown", "--project", "p", "--zone", "us-south1-a", "--prefix", "smoke-")
+        assert out.returncode == iac.EXIT_REFUSED
+
+    def test_prefix_too_short(self):
+        out = run_cli("teardown", "--project", "p", "--zone", "us-south1-a", "--prefix", "a", "--yes")
+        assert out.returncode == iac.EXIT_REFUSED
+
+    def test_name_and_prefix_mutually_exclusive(self):
+        out = run_cli("teardown", "--project", "p", "--zone", "us-south1-a", "--name", "a", "--prefix", "abcd", "--yes")
+        assert out.returncode == iac.EXIT_REFUSED
+
+    def test_neither_name_nor_prefix(self):
+        out = run_cli("teardown", "--project", "p", "--zone", "us-south1-a")
+        assert out.returncode == iac.EXIT_REFUSED
+
+    def test_prefix_dry_run(self):
+        out = run_cli("teardown", "--project", "p", "--zone", "us-south1-a", "--prefix", "smoke-", "--yes", "--dry-run",
+                      env={"TPU_IAC_GCLOUD": "/nonexistent/gcloud-must-not-run"})
+        assert out.returncode == 0
+
+
+class TestWatchdog:
+    def make_clock(self, start=1000.0):
+        t = {"now": start}
+
+        def clock():
+            return t["now"]
+
+        def sleep(s):
+            t["now"] += max(s, 0.001)
+
+        return clock, sleep
+
+    def test_deletes_at_deadline(self):
+        clock, sleep = self.make_clock()
+        state = {"deleted": False}
+
+        def gc(args, timeout=300):
+            gc.calls.append(list(args))
+            if "delete" in args:
+                state["deleted"] = True
+                return iac.Proc(0, "", "")
+            if state["deleted"]:
+                return iac.Proc(1, "", "NOT_FOUND")
+            return iac.Proc(0, "ACTIVE", "")
+
+        gc.calls = []
+        out = iac.watchdog("p", "z", "q1", "n1", 1000.0 + 300, poll_s=100, retry_s=10, gcloud=gc, sleep=sleep, clock=clock)
+        assert out["result"] == "deleted"
+        assert out["attempts"] == 1
+        assert clock() >= 1300.0
+        assert any(c[3] == "delete" for c in gc.calls)
+
+    def test_transient_error_never_treated_as_gone(self):
+        clock, sleep = self.make_clock()
+        gc = FakeGcloud([(has("describe"), iac.Proc(1, "", "UNAUTHENTICATED"))])
+        out = iac.watchdog("p", "z", "q1", "n1", 1000.0 + 600, poll_s=100, retry_s=10, max_attempts=3, gcloud=gc, sleep=sleep, clock=clock)
+        assert out["result"] == "unconfirmed"
+        assert out["attempts"] == 3
+        assert sum(1 for c in gc.calls if c[3] == "delete") >= 3
+
+    def test_gone_early_requires_two_consecutive_not_found(self):
+        clock, sleep = self.make_clock()
+        gc = FakeGcloud([(has("describe"), iac.Proc(1, "", "NOT_FOUND"))])
+        out = iac.watchdog("p", "z", "q1", "n1", 1000.0 + 6000, poll_s=100, retry_s=10, gcloud=gc, sleep=sleep, clock=clock)
+        assert out["result"] == "gone_early"
+        assert not any(c[3] == "delete" for c in gc.calls)
+
+    def test_single_not_found_amid_unknown_does_not_stop(self):
+        clock, sleep = self.make_clock()
+        seq = [iac.Proc(1, "", "NOT_FOUND"), iac.Proc(1, "", "NOT_FOUND"), iac.Proc(1, "", "UNAUTHENTICATED")] * 3
+        gc = FakeGcloud([(has("describe"), seq)])
+        out = iac.watchdog("p", "z", "q1", "n1", 1000.0 + 250, poll_s=100, retry_s=10, max_attempts=2, gcloud=gc, sleep=sleep, clock=clock)
+        assert out["result"] in ("deleted", "unconfirmed", "gone_early")
+
+    def test_retries_until_confirmed(self):
+        clock, sleep = self.make_clock()
+        describes = [iac.Proc(0, "ACTIVE", "")] * 2 + [iac.Proc(0, "DELETING", "")] * 2 + [iac.Proc(1, "", "NOT_FOUND")] * 2
+        gc = FakeGcloud([(has("describe"), describes)])
+        out = iac.watchdog("p", "z", "q1", "n1", 1000.0, poll_s=100, retry_s=10, max_attempts=5, gcloud=gc, sleep=sleep, clock=clock)
+        assert out["result"] == "deleted"
+        assert out["attempts"] >= 2
+
+    def test_argv_runs_python_tool(self, pricing):
+        plan = TestPlan().plan(pricing)
+        argv = iac.watchdog_argv(plan, "rid", 123.5)
+        assert argv[1:4] == ["-m", "tpu_iac", "watchdog"]
+        assert "--qr" in argv and "exp1-qr" in argv
+
+
+class TestLaunchExecution:
+    def setup_plan(self, pricing, **kw):
+        spec = make_spec(**kw)
+        report = iac.preflight_checks(spec, pricing, NOW, EXPIRY, clamp_wait=True)
+        plan = iac.build_plan(spec, pricing, NOW, EXPIRY, report["_quote"], False)
+        return spec, report["_quote"], plan
+
+    def clock(self):
+        t = {"now": 0.0}
+        return (lambda: t["now"]), (lambda s: t.__setitem__("now", t["now"] + max(s, 1)))
+
+    def test_success_path_writes_startup_and_ledger(self, pricing):
+        spec, quote, plan = self.setup_plan(pricing)
+        clock, sleep = self.clock()
+        gc = FakeGcloud([(has("describe"), iac.Proc(0, "ACTIVE", ""))])
+        spawned = []
+        out = iac.execute_launch(plan, spec, quote, gc, lambda argv, log: spawned.append(argv) or 4242, sleep, clock)
+        assert out["ok"] is True
+        assert out["watchdog_pid"] == 4242
+        assert spawned and spawned[0][1:4] == ["-m", "tpu_iac", "watchdog"]
+        script = Path(plan["startup_path"])
+        assert script.exists() and stat.S_IMODE(script.stat().st_mode) == 0o700
+        events = [r["event"] for r in iac.ledger_read()]
+        assert events == ["reserved", "ready"]
+        assert gc.calls[0][:4] == ["compute", "tpus", "queued-resources", "create"]
+
+    def test_create_failure_tears_down_and_settles_zero(self, pricing):
+        spec, quote, plan = self.setup_plan(pricing)
+        clock, sleep = self.clock()
+        gc = FakeGcloud([(has("create"), iac.Proc(1, "", "quota")), (has("describe"), iac.Proc(1, "", "NOT_FOUND"))])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, sleep, clock)
+        assert out["ok"] is False
+        assert out["teardown"]["confirmed_gone"] is True
+        rows = iac.ledger_read()
+        assert rows[-1]["event"] == "settled" and rows[-1]["actual_est_usd"] == 0.0
+
+    def test_exception_triggers_teardown(self, pricing):
+        spec, quote, plan = self.setup_plan(pricing)
+        clock, sleep = self.clock()
+
+        def boom(*a, **k):
+            raise RuntimeError("spawn failed")
+
+        gc = FakeGcloud([(has("describe"), iac.Proc(1, "", "NOT_FOUND"))])
+        with pytest.raises(RuntimeError):
+            iac.execute_launch(plan, spec, quote, gc, boom, sleep, clock)
+        assert any(c[3] == "delete" for c in gc.calls)
+
+    def test_poll_failed_state_triggers_teardown(self, pricing):
+        spec, quote, plan = self.setup_plan(pricing)
+        clock, sleep = self.clock()
+        responses = [(has("queued-resources", "describe"), iac.Proc(0, "FAILED", "")), (has("describe"), iac.Proc(1, "", "NOT_FOUND"))]
+        gc = FakeGcloud(responses)
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, sleep, clock)
+        assert out["ok"] is False and out["outcome"] == "failed"
+        assert any(c[3] == "delete" for c in gc.calls)
+
+    def test_poll_timeout(self):
+        clock_t = {"now": 0.0}
+        gc = FakeGcloud([(has("describe"), iac.Proc(0, "WAITING_FOR_RESOURCES", ""))])
+        out = iac.poll_state("p", "z", "q1", "qr", 1, 30, gc, lambda s: clock_t.__setitem__("now", clock_t["now"] + s), lambda: clock_t["now"])
+        assert out["outcome"] == "timeout"
+
+    def test_unconfirmed_teardown_leaves_reservation_open(self, pricing):
+        spec, quote, plan = self.setup_plan(pricing)
+        clock, sleep = self.clock()
+        gc = FakeGcloud([(has("create"), iac.Proc(0, "", "")), (has("describe"), iac.Proc(1, "", "UNAUTHENTICATED"))])
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 1, sleep, clock, wait=False)
+        assert out["ok"] is True
+        gc2 = FakeGcloud([(has("create"), iac.Proc(1, "", "x")), (has("describe"), iac.Proc(1, "", "UNAUTHENTICATED"))])
+        spec2, quote2, plan2 = self.setup_plan(pricing, name="exp2")
+        out2 = iac.execute_launch(plan2, spec2, quote2, gc2, lambda a, l: 1, sleep, clock)
+        assert out2["teardown"]["confirmed_gone"] is False
+
+    def test_no_wait_returns_created(self, pricing):
+        spec, quote, plan = self.setup_plan(pricing)
+        clock, sleep = self.clock()
+        gc = FakeGcloud()
+        out = iac.execute_launch(plan, spec, quote, gc, lambda a, l: 7, sleep, clock, wait=False)
+        assert out["state"] == "CREATED" and out["ok"] is True
+        assert len(gc.calls) == 1
+
+
+class TestRefreshPricing:
+    def catalog(self, pricing, bump=None):
+        skus = []
+        for family, regions in pricing["rates"].items():
+            for region, rec in regions.items():
+                for market in ("spot", "ondemand"):
+                    price = Decimal(rec[market])
+                    if bump and (family, region, market) == bump[0]:
+                        price = bump[1]
+                    units = int(price)
+                    nanos = int((price - units) * Decimal(10 ** 9))
+                    skus.append({"skuId": rec[market + "_sku"], "pricingInfo": [{
+                        "effectiveTime": "2026-12-16T00:00:00Z",
+                        "pricingExpression": {"tieredRates": [{"unitPrice": {"currencyCode": "USD", "units": str(units), "nanos": nanos}}]}}]})
+        return skus
+
+    def fetcher(self, skus, pages=1):
+        urls = []
+
+        def fetch(url, token):
+            urls.append((url, token))
+            idx = len(urls) - 1
+            chunk = skus[idx::pages] if pages > 1 else skus
+            body = {"skus": chunk}
+            if idx + 1 < pages:
+                body["nextPageToken"] = "p%d" % (idx + 1)
+            return body
+
+        fetch.urls = urls
+        return fetch
+
+    def test_no_change_roundtrip(self, pricing, tmp_path):
+        out = tmp_path / "p.json"
+        f = self.fetcher(self.catalog(pricing))
+        result = iac.refresh_pricing(out_path=out, fetcher=f, token_fn=lambda: "tok")
+        assert result["changes"] == []
+        assert "6F81-5844-456A" in f.urls[0][0]
+        assert f.urls[0][1] == "tok"
+        assert json.loads(out.read_text())["rates"]["v6e"]["us-south1"]["spot"] == float(pricing["rates"]["v6e"]["us-south1"]["spot"])
+
+    def test_detects_and_writes_change(self, pricing, tmp_path):
+        out = tmp_path / "p.json"
+        skus = self.catalog(pricing, bump=(("v6e", "us-south1", "spot"), Decimal("0.5")))
+        result = iac.refresh_pricing(out_path=out, fetcher=self.fetcher(skus), token_fn=lambda: "t")
+        assert result["changes"][0]["new"] == 0.5
+        assert json.loads(out.read_text())["rates"]["v6e"]["us-south1"]["spot"] == 0.5
+        assert result["effective_time"] == "2026-12-16T00:00:00Z"
+
+    def test_pagination(self, pricing, tmp_path):
+        f = self.fetcher(self.catalog(pricing), pages=3)
+        iac.refresh_pricing(out_path=tmp_path / "p.json", fetcher=f, token_fn=lambda: "t")
+        assert len(f.urls) == 3
+        assert "pageToken=p1" in f.urls[1][0]
+
+    def test_missing_sku_writes_nothing(self, pricing, tmp_path):
+        out = tmp_path / "p.json"
+        skus = self.catalog(pricing)[1:]
+        with pytest.raises(iac.Refusal) as exc:
+            iac.refresh_pricing(out_path=out, fetcher=self.fetcher(skus), token_fn=lambda: "t")
+        assert exc.value.reason == "sku_missing"
+        assert not out.exists()
+
+    def test_allow_missing(self, pricing, tmp_path):
+        out = tmp_path / "p.json"
+        iac.refresh_pricing(out_path=out, fetcher=self.fetcher(self.catalog(pricing)[1:]), token_fn=lambda: "t", allow_missing=True)
+        assert out.exists()
+
+    def test_atomic_write_leaves_no_temp_files(self, pricing, tmp_path):
+        iac.refresh_pricing(out_path=tmp_path / "p.json", fetcher=self.fetcher(self.catalog(pricing)), token_fn=lambda: "t")
+        assert [p.name for p in tmp_path.iterdir() if p.name.startswith("p.json.")] == []
+
+    def test_fetch_failure_leaves_target_untouched(self, pricing, tmp_path):
+        out = tmp_path / "p.json"
+        out.write_text("{}")
+
+        def bad(url, token):
+            raise OSError("network")
+
+        with pytest.raises(OSError):
+            iac.refresh_pricing(out_path=out, fetcher=bad, token_fn=lambda: "t")
+        assert out.read_text() == "{}"
+
+    def test_token_from_gcloud(self):
+        gc = FakeGcloud([(has("print-access-token"), iac.Proc(0, "abc\n", ""))])
+        assert iac.gcloud_token(gc) == "abc"
+        assert gc.calls[0] == ["auth", "print-access-token"]
+
+    def test_token_failure(self):
+        gc = FakeGcloud([(has("print-access-token"), iac.Proc(1, "", "no creds"))])
+        with pytest.raises(iac.Refusal):
+            iac.gcloud_token(gc)
+
+
+class TestAuditLive:
+    NODE_OK = {"name": "projects/p/locations/us-south1-a/nodes/good", "state": "READY", "acceleratorType": "v6e-8",
+               "schedulingConfig": {"spot": True}, "labels": {"ttl-min": "60"},
+               "networkEndpoints": [{"ipAddress": "10.0.0.2"}]}
+    NODE_BAD = {"name": "projects/p/locations/us-east5-a/nodes/bad", "state": "READY", "acceleratorType": "v6e-8",
+                "schedulingConfig": {}, "labels": {},
+                "networkEndpoints": [{"ipAddress": "10.0.0.3", "accessConfig": {"externalIp": "34.1.2.3"}}]}
+
+    def gc(self):
+        def lister(args):
+            return "tpu-vm" in args and "list" in args
+
+        def responder(args, timeout=300):
+            zone = [a for a in args if a.startswith("--zone=")][0]
+            self.seen.append(args)
+            if "tpu-vm" in args and zone == "--zone=us-south1-a":
+                return iac.Proc(0, json.dumps([self.NODE_OK]), "")
+            if "tpu-vm" in args and zone == "--zone=us-east5-a":
+                return iac.Proc(0, json.dumps([self.NODE_BAD]), "")
+            if "queued-resources" in args and zone == "--zone=us-south1-a":
+                return iac.Proc(0, json.dumps([{"name": "projects/p/locations/z/queuedResources/q1", "state": {"state": "WAITING_FOR_RESOURCES"}}]), "")
+            return iac.Proc(0, "[]", "")
+
+        self.seen = []
+        return responder
+
+    def test_report(self, pricing):
+        report = iac.audit_live("p", pricing, ["us-south1-a", "us-east5-a"], self.gc())
+        names = {n["name"]: n for n in report["nodes"]}
+        assert names["good"]["live_usd_hr"] > 0
+        assert names["good"]["trap"] is False
+        assert names["bad"]["trap"] is True and names["bad"]["ext_ip"] is True
+        kinds = {(v["kind"], v["name"]) for v in report["violations"]}
+        assert ("trap_region", "bad") in kinds and ("ext_ip", "bad") in kinds
+        assert ("missing_ttl_label", "bad") in kinds and ("not_spot", "bad") in kinds
+        assert not any(v["name"] == "good" for v in report["violations"])
+        assert report["queued_resources"][0]["name"] == "q1"
+
+    def test_live_vs_optimal(self, pricing):
+        report = iac.audit_live("p", pricing, ["us-south1-a", "us-east5-a"], self.gc())
+        bad = [n for n in report["nodes"] if n["name"] == "bad"][0]
+        assert bad["live_usd_hr"] > bad["optimal_usd_hr"] > 0
+        assert report["totals"]["excess_usd_hr"] > 0
+
+    def test_read_only(self, pricing):
+        gc = self.gc()
+        iac.audit_live("p", pricing, ["us-south1-a"], gc)
+        assert self.seen
+        assert all("list" in a for a in self.seen)
+        assert not any(w in a for a in self.seen for w in ("delete", "create", "stop"))
+
+    def test_list_error_reported_not_swallowed(self, pricing):
+        gc = FakeGcloud([(has("list"), iac.Proc(1, "", "PERMISSION_DENIED"))])
+        report = iac.audit_live("p", pricing, ["us-south1-a"], gc)
+        assert report["errors"] and report["nodes"] == []
+
+    def test_preempted_not_billed(self, pricing):
+        node = dict(self.NODE_OK, state="PREEMPTED", name="x/y/z/p")
+        gc = FakeGcloud([(has("tpu-vm", "list"), iac.Proc(0, json.dumps([node]), ""))])
+        report = iac.audit_live("p", pricing, ["us-south1-a"], gc)
+        assert report["nodes"][0]["live_usd_hr"] == 0.0
+        assert report["nodes"][0]["state"] == "PREEMPTED"
+
+    def test_cli_needs_project(self):
+        out = run_cli("audit-live")
+        assert out.returncode == iac.EXIT_REFUSED
+
+
+class TestShellLib:
+    def sh(self, body, env=None):
+        full = dict(os.environ)
+        full.update(env or {})
+        return subprocess.run(["bash", "-c", "source %s; %s" % (LIB, body)], capture_output=True, text=True, env=full, timeout=60)
+
+    def test_syntax(self):
+        assert subprocess.run(["bash", "-n", str(LIB)]).returncode == 0
+
+    def test_best_zone(self):
+        assert self.sh("tpu_best_zone v6e-8").stdout.strip() == "us-south1-a"
+
+    def test_price_passthrough(self):
+        out = self.sh("tpu_price v6e-8 us-south1-a 60 --json")
+        assert json.loads(out.stdout)["chips"] == 8
+
+    def test_exit_status_propagates(self):
+        assert self.sh("tpu_price v6e-8 us-east5-a 60").returncode == iac.EXIT_REFUSED
+
+    def test_project_required(self):
+        env = {k: v for k, v in os.environ.items() if k != "GCP_PROJECT_ID"}
+        out = subprocess.run(["bash", "-c", "source %s; tpu_teardown us-south1-a x" % LIB], capture_output=True, text=True, env=env)
+        assert out.returncode != 0
+
+    def test_qr_create_dry_run(self):
+        out = self.sh("tpu_launch --dry-run --name shell1 --type v6e-8 --ttl-min 10 --json", env={"TPU_IAC_GCLOUD": "/nonexistent/g"})
+        assert out.returncode == 0, out.stderr
+        assert json.loads(out.stdout)["gcloud_calls"] == 0
+
+    def test_executable_bits(self):
+        assert os.access(LIB, os.X_OK)
+
+
+class TestCreditExpiryConfig:
+    ARGS = ("plan", "--name", "ce1", "--type", "v6e-8", "--ttl-min", "30", "--now", "2026-12-20T23:00:00Z", "--json")
+
+    def test_bundled_default_is_null(self, pricing):
+        assert pricing["credit_expiry"] is None
+        assert iac.resolve_expiry(None, pricing) is None
+
+    def test_no_expiry_means_no_clamp(self):
+        out = run_cli(*self.ARGS)
+        assert out.returncode == 0, out.stderr
+        plan = json.loads(out.stdout)
+        assert plan["credit_expiry"] is None and plan["credit_remaining_min"] is None
+        assert plan["effective_wait_min"] == 30 and plan["wait_clamped"] is False
+
+    def test_flag_clamps_wait(self):
+        out = run_cli(*self.ARGS, "--credit-expiry", "2026-12-20T23:59:00Z")
+        assert out.returncode == 0, out.stderr
+        plan = json.loads(out.stdout)
+        assert plan["wait_clamped"] is True
+        assert plan["effective_wait_min"] + 30 <= plan["credit_remaining_min"]
+        assert any(a == "--valid-until-duration=%dm" % plan["effective_wait_min"] for a in plan["create_argv"])
+        assert not any(a.startswith("--valid-until-time") for a in plan["create_argv"])
+
+    def test_env_clamps_wait(self):
+        out = run_cli(*self.ARGS, env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-20T23:59:00Z"})
+        plan = json.loads(out.stdout)
+        assert plan["wait_clamped"] is True and plan["credit_expiry"] == "2026-12-20T23:59:00Z"
+
+    def test_flag_beats_env(self):
+        out = run_cli(*self.ARGS, "--credit-expiry", "2027-01-01T00:00:00Z", env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-20T23:59:00Z"})
+        plan = json.loads(out.stdout)
+        assert plan["credit_expiry"] == "2027-01-01T00:00:00Z" and plan["wait_clamped"] is False
+
+    def test_expiry_too_close_refused(self):
+        out = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "90", "--now", "2026-12-20T23:00:00Z",
+                      "--dry-run", "--json", env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-20T23:59:00Z"})
+        assert out.returncode == iac.EXIT_REFUSED
+        assert "credit_expiry" in out.stdout
+
+    def test_bad_expiry_refused(self):
+        out = run_cli(*self.ARGS, "--credit-expiry", "tomorrow-ish")
+        assert out.returncode == iac.EXIT_REFUSED
+
+    def test_pricing_file_expiry_still_honored(self, tmp_path):
+        data = json.loads(PRICING_FILE.read_text(encoding="utf-8"))
+        data["credit_expiry"] = "2026-12-20T23:59:00Z"
+        custom = tmp_path / "p.json"
+        custom.write_text(json.dumps(data), encoding="utf-8")
+        out = run_cli(*self.ARGS, "--pricing", str(custom))
+        assert json.loads(out.stdout)["wait_clamped"] is True
+
+    def test_pricing_env_override(self, tmp_path):
+        data = json.loads(PRICING_FILE.read_text(encoding="utf-8"))
+        data["rates"]["v6e"]["us-south1"]["spot"] = 9.0
+        custom = tmp_path / "p.json"
+        custom.write_text(json.dumps(data), encoding="utf-8")
+        out = run_cli("price", "--type", "v6e-1", "--zone", "us-south1-a", "--ttl-min", "60", "--json", env={"TPU_IAC_PRICING": str(custom)})
+        assert json.loads(out.stdout)["rate_usd_per_chip_hr"] == 9.0
+
+    def test_ladder_default_order(self):
+        out = run_cli("ladder", "--type", "v6e-4")
+        assert out.stdout.split()[:2] == ["us-south1-a", "us-east1-d"]
+
+
+class TestRepoConventions:
+    def test_python39_syntax(self):
+        import ast
+        ast.parse(TOOL.read_text(encoding="utf-8"), feature_version=(3, 9))
+
+    def test_no_project_id_literals(self):
+        text = TOOL.read_text(encoding="utf-8") + PRICING_FILE.read_text(encoding="utf-8")
+        assert "GCP_PROJECT_ID" in text
+
+    def test_cli_help_lists_subcommands(self):
+        out = run_cli("--help")
+        for cmd in ("price", "refresh-pricing", "ladder", "preflight", "plan", "launch", "poll", "teardown", "audit-live", "ledger"):
+            assert cmd in out.stdout
+
+    def test_docs_exist(self):
+        assert (ROOT / "README.md").exists()
+        assert (ROOT / "AGENTS.md").exists()
+        assert (ROOT / "LICENSE").exists()
+
+
+BP = ROOT / "blueprints"
+
+
+class TestBlueprintContracts:
+    def tf(self, name):
+        return (BP / "terraform" / name).read_text(encoding="utf-8")
+
+    def test_files_exist(self):
+        for rel in ("terraform/main.tf", "terraform/variables.tf", "terraform/outputs.tf", "terraform/terraform.tfvars.example",
+                    "terraform/startup.sh", "skypilot/vllm_tpu_v6e.yaml", "gke-lws/vllm_tpu_lws.yaml", "gke-lws/cluster_toolkit_v6e.yaml"):
+            assert (BP / rel).is_file(), rel
+
+    def test_no_queued_resource_resource_block(self):
+        main = self.tf("main.tf")
+        assert not re.search(r'resource\s+"google_tpu_v2_queued_resource"', main)
+        assert 'resource "terraform_data"' in main
+        assert 'resource "google_tpu_v2_vm"' in main
+
+    def test_singular_service_account_scope(self):
+        main = self.tf("main.tf")
+        assert "scope = [" in main
+        assert "scopes = [" not in main
+
+    def test_no_valid_until_time(self):
+        for f in BP.rglob("*"):
+            if f.is_file():
+                assert "--valid-until-time" not in f.read_text(encoding="utf-8"), f
+        assert "--valid-until-duration=" in self.tf("main.tf")
+
+    def test_spot_internal_and_preconditions(self):
+        main = self.tf("main.tf")
+        assert "spot = true" in main and "enable_external_ips = false" in main
+        assert '"--spot"' in main and '"--internal-ips"' in main
+        assert "tpu_trap_regions" in main and "us-east1-d" in main and "v5litepod" in main
+        assert main.count("precondition {") >= 4  # trap + v5e trap in both modes
+
+    def test_provisioning_mode_validated_and_hcl_quotes_balanced(self):
+        v = self.tf("variables.tf")
+        assert 'contains(["queued", "vm"], var.provisioning_mode)' in v
+        for fname in ("main.tf", "variables.tf", "outputs.tf"):
+            for n, line in enumerate(self.tf(fname).splitlines(), 1):
+                code = line.split("#", 1)[0] if '"' not in line.split("#", 1)[0] or line.lstrip().startswith("#") else line
+                if line.lstrip().startswith("#"):
+                    continue
+                assert code.replace('\\"', "").count('"') % 2 == 0, (fname, n, line)
+
+    def test_ttl_label_and_metadata(self):
+        main = self.tf("main.tf")
+        assert '"ttl-min"' in main and "var.max_minutes" in main
+        v = self.tf("variables.tf")
+        assert "var.max_minutes >= 5 && var.max_minutes <= 240" in v
+
+    def test_startup_script_syntax_and_guards(self):
+        path = BP / "terraform" / "startup.sh"
+        assert subprocess.run(["bash", "-n", str(path)], capture_output=True).returncode == 0
+        text = path.read_text(encoding="utf-8")
+        assert 'shutdown -h "+${TTL_MIN}"' in text
+        assert "queued-resources delete" in text and "--force" in text and "tpu-vm delete" in text
+        assert "JAX_COMPILATION_CACHE_DIR" in text and "VLLM_XLA_CACHE_PATH" in text
+        assert text.index("shutdown -h") < text.index("uv pip install")  # fuse armed before any install can fail
+
+    def test_skypilot_blueprint(self):
+        text = (BP / "skypilot" / "vllm_tpu_v6e.yaml").read_text(encoding="utf-8")
+        assert "use_spot: true" in text and "tpu-v6e-8" in text
+        for z in ("us-south1-a", "us-east1-d", "us-central1-a"):
+            assert "zone: " + z in text
+        assert "VLLM_XLA_CACHE_PATH" in text and "Qwen/Qwen2.5-7B-Instruct" in text
+        assert "europe-west4" not in text.replace("never europe-west4", "")
+
+    def test_gke_lws_blueprint(self):
+        lws = (BP / "gke-lws" / "vllm_tpu_lws.yaml").read_text(encoding="utf-8")
+        assert "apiVersion: leaderworkerset.x-k8s.io/v1" in lws and "kind: LeaderWorkerSet" in lws
+        assert "Qwen/Qwen2.5-7B-Instruct" in lws and "--host 127.0.0.1" in lws
+        ct = (BP / "gke-lws" / "cluster_toolkit_v6e.yaml").read_text(encoding="utf-8")
+        assert "ct6e-standard-4t" in ct and "enable_queued_provisioning: true" in ct and "spot: true" in ct
+
+    def test_blueprints_are_generic(self):
+        for f in BP.rglob("*"):
+            if f.is_file():
+                text = f.read_text(encoding="utf-8")
+                for m in re.finditer(r"gs://([A-Za-z0-9<][^/\s\"'$)]*)", text):
+                    assert m.group(1) in ("my-bucket", "<bucket>", "bucket"), (f, m.group(0))

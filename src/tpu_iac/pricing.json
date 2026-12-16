@@ -1,0 +1,292 @@
+{
+  "schema_version": 1,
+  "service_id": "6F81-5844-456A",
+  "effective_time": "2026-12-15T08:00:00Z",
+  "currency": "USD",
+  "unit": "usd_per_chip_hour",
+  "credit_expiry": null,
+  "families": {
+    "v6e": {
+      "sku_family": "TpuV6e",
+      "chips_divisor": 1,
+      "runtime_version": "v2-alpha-tpuv6e"
+    },
+    "v5litepod": {
+      "sku_family": "TpuV5e",
+      "chips_divisor": 1,
+      "runtime_version": "v2-alpha-tpuv5-lite"
+    },
+    "v5p": {
+      "sku_family": "TpuV5p",
+      "chips_divisor": 2,
+      "runtime_version": "v2-alpha-tpuv5"
+    }
+  },
+  "rates": {
+    "v6e": {
+      "us-south1": {
+        "spot": 0.459758,
+        "spot_sku": "6A77-B7ED-18AD",
+        "ondemand": 2.7,
+        "ondemand_sku": "2549-F208-72FA",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-central1": {
+        "spot": 0.604165,
+        "spot_sku": "9A7C-D787-1EFD",
+        "ondemand": 2.7,
+        "ondemand_sku": "446F-AA1E-245D",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-east1": {
+        "spot": 0.604165,
+        "spot_sku": "9A7C-D787-1EFD",
+        "ondemand": 2.7,
+        "ondemand_sku": "446F-AA1E-245D",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-west1": {
+        "spot": 0.604165,
+        "spot_sku": "9A7C-D787-1EFD",
+        "ondemand": 2.7,
+        "ondemand_sku": "446F-AA1E-245D",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-east5": {
+        "spot": 1.62,
+        "spot_sku": "7270-1ACC-32F4",
+        "ondemand": 2.7,
+        "ondemand_sku": "C4E3-1652-BF17",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "3.52x the cheapest v6e spot rate"
+      },
+      "europe-west4": {
+        "spot": 1.782,
+        "spot_sku": "1966-3CD9-ADA4",
+        "ondemand": 2.97,
+        "ondemand_sku": "5682-23F1-7895",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "3.88x the cheapest v6e spot rate"
+      },
+      "asia-northeast1": {
+        "spot": 1.944,
+        "spot_sku": "A18F-4F6E-D3EA",
+        "ondemand": 3.24,
+        "ondemand_sku": "D45A-993A-C7F1",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "4.23x the cheapest v6e spot rate"
+      }
+    },
+    "v5litepod": {
+      "us-central1": {
+        "spot": 0.377295,
+        "spot_sku": "A9FF-6143-F24B",
+        "ondemand": 1.2,
+        "ondemand_sku": "8CCB-D501-DA04",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-east1": {
+        "spot": 0.377295,
+        "spot_sku": "A9FF-6143-F24B",
+        "ondemand": 1.2,
+        "ondemand_sku": "8CCB-D501-DA04",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-west1": {
+        "spot": 0.377295,
+        "spot_sku": "A9FF-6143-F24B",
+        "ondemand": 1.2,
+        "ondemand_sku": "8CCB-D501-DA04",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-east5": {
+        "spot": 0.57,
+        "spot_sku": "400F-DBE6-6CD4",
+        "ondemand": 1.2,
+        "ondemand_sku": "9CAE-F3E0-6D67",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "empty v5e quota in us-east5"
+      },
+      "us-west4": {
+        "spot": 0.624793,
+        "spot_sku": "462B-8A80-23FF",
+        "ondemand": 1.2,
+        "ondemand_sku": "D927-B1F4-0507",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "europe-west4": {
+        "spot": 0.750253,
+        "spot_sku": "5930-1CE2-BA7B",
+        "ondemand": 1.56,
+        "ondemand_sku": "6F35-2B43-18B4",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "cross-region egress and 1.99x the cheapest v5e spot rate"
+      },
+      "us-south1": {
+        "spot": 0.831151,
+        "spot_sku": "8382-A5B0-C94F",
+        "ondemand": 1.416,
+        "ondemand_sku": "79C2-90CB-0566",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "2.20x more expensive than us-central1 for v5e"
+      },
+      "asia-northeast1": {
+        "spot": 0.138694,
+        "spot_sku": "6FE4-5CA7-77BD",
+        "ondemand": 1.54104,
+        "ondemand_sku": "1854-9C76-15CC",
+        "status": "trap",
+        "queueing_supported": false,
+        "reason": "GCP code 3: queueing unsupported, and high cross-region egress"
+      }
+    },
+    "v5p": {
+      "us-west4": {
+        "spot": 0.45159,
+        "spot_sku": "05FC-B8C1-D487",
+        "ondemand": 4.561515,
+        "ondemand_sku": "C3C2-E9BC-9727",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "historically broken capacity for v5p-8"
+      },
+      "asia-northeast1": {
+        "spot": 0.5149,
+        "spot_sku": "A2CD-C5B3-BD91",
+        "ondemand": 5.20101,
+        "ondemand_sku": "71E8-0611-EDB2",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-south1": {
+        "spot": 0.593309,
+        "spot_sku": "824B-BE6F-5FAC",
+        "ondemand": 4.779,
+        "ondemand_sku": "E48B-3D30-9CC2",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-central1": {
+        "spot": 0.871233,
+        "spot_sku": "B9D7-79F3-DFA3",
+        "ondemand": 4.2,
+        "ondemand_sku": "344F-7863-99C8",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-east1": {
+        "spot": 0.871233,
+        "spot_sku": "B9D7-79F3-DFA3",
+        "ondemand": 4.2,
+        "ondemand_sku": "344F-7863-99C8",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "us-west1": {
+        "spot": 0.871233,
+        "spot_sku": "B9D7-79F3-DFA3",
+        "ondemand": 4.2,
+        "ondemand_sku": "344F-7863-99C8",
+        "status": "ok",
+        "queueing_supported": true
+      },
+      "europe-west4": {
+        "spot": 1.179146,
+        "spot_sku": "9D2D-97D0-2314",
+        "ondemand": 4.2525,
+        "ondemand_sku": "C2E4-3E67-7F31",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "1.35x the proven v5p spot rate"
+      },
+      "us-east5": {
+        "spot": 1.202254,
+        "spot_sku": "DAAB-F936-EB8E",
+        "ondemand": 4.2,
+        "ondemand_sku": "7E40-7406-3045",
+        "status": "trap",
+        "queueing_supported": true,
+        "reason": "1.38x the proven v5p spot rate"
+      }
+    }
+  },
+  "zones": {
+    "us-south1-a": {
+      "region": "us-south1",
+      "hardware": [
+        "v6e",
+        "v5litepod"
+      ],
+      "ladder_priority": 0
+    },
+    "us-east1-d": {
+      "region": "us-east1",
+      "hardware": [
+        "v6e"
+      ],
+      "ladder_priority": 1
+    },
+    "us-central1-a": {
+      "region": "us-central1",
+      "hardware": [
+        "v6e",
+        "v5litepod",
+        "v5p"
+      ],
+      "ladder_priority": 2
+    },
+    "us-west1-c": {
+      "region": "us-west1",
+      "hardware": [
+        "v6e",
+        "v5litepod"
+      ],
+      "ladder_priority": 3
+    }
+  },
+  "audit_zones": [
+    "us-south1-a",
+    "us-east1-d",
+    "us-central1-a",
+    "us-west1-c",
+    "us-west4-a",
+    "us-east5-a",
+    "us-east5-b",
+    "europe-west4-a",
+    "europe-west4-b",
+    "asia-northeast1-a",
+    "asia-northeast1-b"
+  ],
+  "transfer": {
+    "origin_region": "us-central1",
+    "usd_per_gib": {
+      "us-central1": 0.0,
+      "us-east1": 0.02,
+      "us-west1": 0.02,
+      "us-east5": 0.02,
+      "us-west4": 0.02,
+      "us-south1": 0.02,
+      "europe-west4": 0.05,
+      "asia-northeast1": 0.08
+    }
+  },
+  "notes": [
+    "v5p-N is billed per chip-hour: chips = N // 2 (v5p-8 = 4 chips); v6e-N and v5litepod-N: chips = N.",
+    "us-east1-d has no v5e hardware: use us-central1-a or us-west1-c.",
+    "Refresh with: tools/tpu_exp_iac.py refresh-pricing"
+  ]
+}

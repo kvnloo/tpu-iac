@@ -1,0 +1,148 @@
+# Part of tpu-iac blueprints. Generic and parameterized: no project, bucket or personal IDs live here.
+
+terraform {
+  required_version = ">= 1.4"
+  required_providers {
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = ">= 6.0.0"
+    }
+  }
+}
+
+provider "google-beta" {
+  project = var.project_id
+  region  = local.region
+}
+
+locals {
+  region    = join("-", slice(split("-", var.zone), 0, 2))
+  qr_id     = "${var.node_id}-qr"
+  is_queued = var.provisioning_mode == "queued"
+  labels = {
+    role         = "tpu-iac"
+    accel        = var.accel_label
+    "managed-by" = "tpu-iac"
+    "ttl-min"    = tostring(var.max_minutes)
+  }
+  labels_csv = join(",", [for k, v in local.labels : "${k}=${v}"])
+  metadata_pairs = concat(
+    ["tpu-node-id=${var.node_id}", "tpu-qr-name=${local.qr_id}", "ttl-min=${var.max_minutes}", "model-name=${var.model_name}"],
+    var.model_gcs_mirror_uri == "" ? [] : ["model-gcs-mirror=${var.model_gcs_mirror_uri}"],
+    var.xla_cache_uri == "" ? [] : ["xla-cache-uri=${var.xla_cache_uri}"],
+  )
+  # Fail-closed capacity traps (regions where Spot v6e/v5e capacity is chronically unavailable).
+  tpu_trap_regions = ["europe-west4", "us-east5", "asia-northeast1"]
+  # Exact guardrail-complete Spot Queued Resource argv (the duration flag only; never combined with the absolute-time flag, which trips the SetValidInterval mutex).
+  queued_create_argv = concat(
+    [
+      "gcloud", "compute", "tpus", "queued-resources", "create", local.qr_id,
+      "--project=${var.project_id}",
+      "--zone=${var.zone}",
+      "--node-id=${var.node_id}",
+      "--accelerator-type=${var.accelerator_type}",
+      "--runtime-version=${var.runtime_version}",
+      "--spot",
+      "--internal-ips",
+      "--valid-until-duration=${var.max_minutes}m",
+      "--labels=${local.labels_csv}",
+      "--metadata=${join(",", local.metadata_pairs)}",
+      "--metadata-from-file=startup-script=startup.sh",
+    ],
+    var.network == "default" ? [] : ["--network=${var.network}"],
+    var.subnetwork == "" ? [] : ["--subnetwork=${var.subnetwork}"],
+    var.service_account_email == "" ? [] : [
+      "--service-account=${var.service_account_email}",
+      "--service-account-scopes=https://www.googleapis.com/auth/cloud-platform",
+    ],
+    ["--async"],
+  )
+  queued_create_command = join(" ", local.queued_create_argv)
+}
+
+# Default queued mode (provisioning_mode = "queued").
+# hashicorp/google-beta's `google_tpu_v2_queued_resource` schema exposes only name/zone/project/tpu.node_spec
+# (no spot, queueing_policy, labels, scheduling_config, service_account, or metadata), so instantiating it
+# would create an unlabelled, TTL-less on-demand TPU. Built-in `terraform_data` enforces all fail-closed
+# preconditions at plan time and emits the exact Spot `gcloud compute tpus queued-resources create` command.
+resource "terraform_data" "tpu_iac_queued_plan" {
+  count = local.is_queued ? 1 : 0
+
+  input = {
+    queued_resource_id = local.qr_id
+    node_id            = var.node_id
+    zone               = var.zone
+    accelerator_type   = var.accelerator_type
+    runtime_version    = var.runtime_version
+    max_minutes        = var.max_minutes
+    labels             = local.labels
+    create_command     = local.queued_create_command
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !contains(local.tpu_trap_regions, local.region)
+      error_message = "Zone is in a TPU trap region (${join(", ", local.tpu_trap_regions)}); refusing."
+    }
+    precondition {
+      condition     = !(startswith(var.accelerator_type, "v5litepod") && var.zone == "us-east1-d")
+      error_message = "v5litepod (v5e) in us-east1-d is a known trap; refusing."
+    }
+  }
+}
+
+# Direct Spot TPU VM mode (provisioning_mode = "vm"). `google_tpu_v2_vm` supports Spot, internal IPs, labels,
+# service_account, and startup-script metadata directly in hashicorp/google-beta.
+resource "google_tpu_v2_vm" "tpu_iac" {
+  provider         = google-beta
+  count            = local.is_queued ? 0 : 1
+  project          = var.project_id
+  name             = var.node_id
+  zone             = var.zone
+  accelerator_type = var.accelerator_type
+  runtime_version  = var.runtime_version
+  labels           = local.labels
+
+  # Spot capacity; the guest self-deletes the node when idle (a halted TPU VM still bills).
+  scheduling_config {
+    spot = true
+  }
+
+  # Private by default: no external IPs. Reach the engine over `gcloud compute tpus tpu-vm ssh --internal-ip`.
+  network_config {
+    network             = var.network
+    subnetwork          = var.subnetwork != "" ? var.subnetwork : null
+    enable_external_ips = false
+  }
+
+  # The reaper calls the TPU delete API; give the node SA tpu.nodes.delete (e.g. roles/tpu.admin),
+  # otherwise it can only halt (which still bills).
+  dynamic "service_account" {
+    for_each = var.service_account_email == "" ? [] : [var.service_account_email]
+    content {
+      email = service_account.value
+      scope = ["https://www.googleapis.com/auth/cloud-platform"]
+    }
+  }
+
+  metadata = {
+    "startup-script"   = file("${path.module}/startup.sh")
+    "tpu-node-id"      = var.node_id
+    "tpu-qr-name"      = ""
+    "ttl-min"          = tostring(var.max_minutes)
+    "model-name"       = var.model_name
+    "model-gcs-mirror" = var.model_gcs_mirror_uri
+    "xla-cache-uri"    = var.xla_cache_uri
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !contains(local.tpu_trap_regions, local.region)
+      error_message = "Zone is in a TPU trap region (${join(", ", local.tpu_trap_regions)}); refusing."
+    }
+    precondition {
+      condition     = !(startswith(var.accelerator_type, "v5litepod") && var.zone == "us-east1-d")
+      error_message = "v5litepod (v5e) in us-east1-d is a known trap; refusing."
+    }
+  }
+}

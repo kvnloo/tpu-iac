@@ -1,0 +1,89 @@
+# Part of tpu-iac blueprints. Generic and parameterized: no project, bucket or personal IDs live here.
+#
+# vLLM on GKE TPU (v6e-8, topology 2x4, 2 host(s) x 4 chips) via LeaderWorkerSet + Ray.
+# Pair with cluster_toolkit_v6e.yaml (Spot + queued provisioning node pool). Requires the LeaderWorkerSet controller.
+# The engine binds 127.0.0.1 inside the leader pod and is reached with `kubectl port-forward pod/<leader> 18000:8000`.
+# Pin the image by digest before real use. XLA cache: pod-local emptyDir (set XLA_CACHE_URI to persist to GCS)
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: tpu-iac-vllm-tpu
+  labels:
+    role: tpu-iac
+    managed-by: tpu-iac
+spec:
+  replicas: 1
+  leaderWorkerTemplate:
+    size: 2
+    restartPolicy: RecreateGroupOnPodRestart
+    leaderTemplate:
+      metadata:
+        labels:
+          role: tpu-iac-leader
+      spec:
+        nodeSelector:
+          cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+          cloud.google.com/gke-tpu-topology: 2x4
+          cloud.google.com/gke-spot: "true"
+        containers:
+          - name: vllm-leader
+            image: vllm/vllm-tpu:latest
+            command: ["/bin/bash", "-c"]
+            args:
+              - |
+                set -euo pipefail
+                ray start --head --port=6379
+                if [ -n "${XLA_CACHE_URI:-}" ]; then
+                  gcloud storage rsync -r -q "${XLA_CACHE_URI%/}/vllm" "$VLLM_XLA_CACHE_PATH" || true
+                  ( while sleep 600; do gcloud storage rsync -r -q "$VLLM_XLA_CACHE_PATH" "${XLA_CACHE_URI%/}/vllm" || true; done ) &
+                fi
+                exec vllm serve "$MODEL_NAME" \
+                  --served-model-name "$MODEL_NAME" \
+                  --dtype bfloat16 --enable-prefix-caching \
+                  --tensor-parallel-size 8 \
+                  --distributed-executor-backend ray \
+                  --max-model-len 16384 \
+                  --host 127.0.0.1 --port 8000
+            env:
+              - {name: MODEL_NAME, value: "Qwen/Qwen2.5-7B-Instruct"}
+              - {name: VLLM_XLA_CACHE_PATH, value: /var/cache/tpu-xla}
+              - {name: JAX_COMPILATION_CACHE_DIR, value: /var/cache/tpu-xla/jax}
+              - {name: XLA_CACHE_URI, value: ""}
+              - {name: PJRT_DEVICE, value: TPU}
+            resources:
+              requests:
+                google.com/tpu: "4"
+              limits:
+                google.com/tpu: "4"
+            volumeMounts:
+              - {name: xla-cache, mountPath: /var/cache/tpu-xla}
+              - {name: dshm, mountPath: /dev/shm}
+        volumes:
+          - name: xla-cache
+            emptyDir: {}
+          - name: dshm
+            emptyDir: {medium: Memory}
+    workerTemplate:
+      spec:
+        nodeSelector:
+          cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+          cloud.google.com/gke-tpu-topology: 2x4
+          cloud.google.com/gke-spot: "true"
+        containers:
+          - name: vllm-worker
+            image: vllm/vllm-tpu:latest
+            command: ["/bin/bash", "-c"]
+            args:
+              - ray start --address="$LWS_LEADER_ADDRESS:6379" --block
+            env:
+              - {name: PJRT_DEVICE, value: TPU}
+            resources:
+              requests:
+                google.com/tpu: "4"
+              limits:
+                google.com/tpu: "4"
+            volumeMounts:
+              - {name: dshm, mountPath: /dev/shm}
+        volumes:
+          - name: dshm
+            emptyDir: {medium: Memory}

@@ -1,0 +1,49 @@
+# Part of tpu-iac blueprints. Generic and parameterized: no project, bucket or personal IDs live here.
+#
+# Usage:  sky launch -c tpu-iac-tpu vllm_tpu_v6e.yaml --env XLA_CACHE_URI=gs://<bucket>/tpu-xla -i 20 --down
+# Spot TPU v6e-8. `-i 20 --down` autostops + tears the cluster down after 20 idle minutes.
+# The engine binds 127.0.0.1 only: reach it with `ssh -L 18000:127.0.0.1:8000 tpu-iac-tpu`.
+name: tpu-iac-vllm-tpu-v6e
+
+resources:
+  accelerators: tpu-v6e-8
+  accelerator_args:
+    runtime_version: v2-alpha-tpuv6e
+  use_spot: true
+  any_of:
+    - zone: us-south1-a
+    - zone: us-east1-d
+    - zone: us-central1-a
+
+envs:
+  MODEL_NAME: "Qwen/Qwen2.5-7B-Instruct"   # override: --env MODEL_NAME=<hf-model-id>
+  XLA_CACHE_URI: ""          # optional gs://bucket/prefix; empty = VM-local cache
+  VLLM_XLA_CACHE_PATH: /var/cache/tpu-xla
+  MAX_MODEL_LEN: "16384"
+  PORT: "8000"
+
+setup: |
+  set -euo pipefail
+  mkdir -p "$VLLM_XLA_CACHE_PATH"
+  uv pip install --prerelease=allow vllm-tpu
+  if [ -n "$XLA_CACHE_URI" ]; then
+    gcloud storage rsync -r -q "${XLA_CACHE_URI%/}/vllm" "$VLLM_XLA_CACHE_PATH" || echo "no warm XLA cache yet"
+  fi
+
+run: |
+  set -euo pipefail
+  export PJRT_DEVICE=TPU
+  export VLLM_XLA_CACHE_PATH
+  if [ -n "$XLA_CACHE_URI" ]; then
+    export JAX_COMPILATION_CACHE_DIR="${XLA_CACHE_URI%/}/jax"
+    ( while sleep 600; do gcloud storage rsync -r -q "$VLLM_XLA_CACHE_PATH" "${XLA_CACHE_URI%/}/vllm" || true; done ) &
+  else
+    export JAX_COMPILATION_CACHE_DIR="$VLLM_XLA_CACHE_PATH/jax"
+  fi
+  vllm serve "$MODEL_NAME" \
+    --served-model-name "$MODEL_NAME" \
+    --dtype bfloat16 \
+    --enable-prefix-caching \
+    --tensor-parallel-size 8 \
+    --max-model-len "$MAX_MODEL_LEN" \
+    --host 127.0.0.1 --port "$PORT"
