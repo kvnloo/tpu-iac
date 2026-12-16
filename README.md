@@ -48,7 +48,7 @@ price | ladder | refresh-pricing | preflight | plan | launch | poll | teardown |
 
 ## Four-layer teardown
 
-1. **EXIT guard.** `launch` deletes the QR and VM if create or poll fails, times out, or is interrupted, then verifies with `describe`.
+1. **EXIT guard.** `launch` deletes the QR and VM if poll fails, times out, or is interrupted after the create was accepted, then verifies with `describe`. If the create itself failed or its outcome is unknown, it deletes only resources whose live labels carry this run's ownership label (below).
 2. **Detached watchdog.** A `start_new_session` process outlives the launcher, deletes at `queue wait + ttl + 5 min` (QR `--force`, then VM) and retries until NOT_FOUND. It needs **two consecutive NOT_FOUND** readings and never treats auth, network, quota or timeout errors as GONE.
 3. **Guest self-delete.** The startup script deletes its own QR (`--force`) then VM before the TTL, after a final XLA cache sync.
 4. **Guest halt.** `shutdown -h +TTL` is armed first in the startup script. A halted TPU VM still bills, which is why layers 1-3 delete.
@@ -61,6 +61,7 @@ Append-only JSONL at `~/.local/state/tpu-iac/spend_ledger.jsonl` (override: `TPU
 - Readiness (`ACTIVE`/`READY`) is recorded once per run, under the ledger lock, by whichever sees it first: `poll` (`--run-id`, or the newest open reservation for `--name`) or the detached watchdog (which also looks once more just before its deadline delete). A later settle therefore bills a no-wait TPU that ran instead of logging $0.
 - Settlement targets the exact `run_id` wherever it is known (`launch`, the watchdog, `teardown --run-id`), so a reused node name cannot charge the wrong run. Without a run id the newest open reservation for the name is used.
 - A reservation is only settled once teardown is confirmed (two-`NOT_FOUND` / describe-verified); otherwise a `teardown_unconfirmed` row is appended and the reservation stays open.
+- **Ownership label.** Every created QR/VM carries `tpu-iac-run-id=<run_id>` (a valid GCP label value). After a failed or ambiguous create, `launch` reads live labels and deletes a resource only if that label matches the run. A name collision (`ALREADY_EXISTS`) or a timeout that finds someone else's resource deletes nothing. A definite rejection with the targets verified foreign or absent settles `confirmed_zero`; a timeout, auth failure, unreadable `describe` or foreign resource leaves a `teardown_unconfirmed` row and the reservation open.
 - `settled.usage` separates `observed` (ready/active/runtime seen), `confirmed_zero` (the create call itself was rejected and deletion confirmed) and `unobserved` (never seen ready, so execution is unknown, not proven zero). `tpu-iac ledger` reports `open_reservations` and `unobserved_usage`.
 
 ## XLA compilation cache

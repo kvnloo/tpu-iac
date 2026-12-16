@@ -1256,6 +1256,270 @@ class TestWatchdogSpawnFailure:
         assert len(unconfirmed) == 1 and unconfirmed[0]["armed"] is False
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# A1: never delete a resource this run does not own after a failed or ambiguous create (offline labelled fake cloud)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class OwnedCloud:
+    """Fake Cloud TPU API that tracks labels. ``create`` is a Proc for a nonzero result, or None to accept.
+
+    ``lands`` makes a nonzero create still provision the labelled resource (a timeout whose request was accepted).
+    ``resources`` pre-seeds foreign resources: {name: {"kind": "qr"|"vm", "labels": {...}, "state": "ACTIVE"}}.
+    """
+
+    def __init__(self, create=None, resources=None, describe_error=None, lands=False, raise_on_create=None, node="exp1"):
+        self.create = create
+        self.lands = lands
+        self.raise_on_create = raise_on_create
+        self.describe_error = describe_error
+        self.node = node
+        self.resources = {k: dict(v) for k, v in (resources or {}).items()}
+        self.calls = []
+
+    @property
+    def deletes(self):
+        return [c for c in self.calls if "delete" in c]
+
+    def provision(self, args):
+        labels = {}
+        for arg in args:
+            if arg.startswith("--labels="):
+                labels = dict(pair.split("=", 1) for pair in arg[len("--labels="):].split(","))
+        qr_name = args[4] if "queued-resources" in args else None
+        if qr_name:
+            self.resources[qr_name] = {"kind": "qr", "labels": dict(labels), "state": "ACTIVE", "node": self.node}
+        self.resources[self.node] = {"kind": "vm", "labels": dict(labels), "state": "READY"}
+
+    def __call__(self, args, timeout=300):
+        self.calls.append(list(args))
+        if "create" in args:
+            if self.raise_on_create:
+                raise self.raise_on_create
+            if self.create is None or self.lands:
+                self.provision(args)
+            return self.create or iac.Proc(0, "", "")
+        name = args[4]
+        if "delete" in args:
+            res = self.resources.pop(name, None)
+            if res and res["kind"] == "qr":
+                self.resources.pop(res["node"], None)
+            return iac.Proc(0, "", "")
+        if self.describe_error:
+            return iac.Proc(1, "", self.describe_error)
+        res = self.resources.get(name)
+        if res is None:
+            return iac.Proc(1, "", "NOT_FOUND: resource was not found")
+        if res["kind"] == "qr":
+            body = {"name": "projects/p/locations/z/queuedResources/" + name, "state": {"state": res["state"]},
+                    "tpu": {"nodeSpec": [{"node": {"labels": res["labels"]}}]}}
+        else:
+            body = {"name": "projects/p/locations/z/nodes/" + name, "state": res["state"], "labels": res["labels"]}
+        return iac.Proc(0, json.dumps(body), "")
+
+
+def delete_kind(argv):
+    return "qr" if "queued-resources" in argv else "vm"
+
+
+FOREIGN = {"ttl-min": "60", "owner": "someone-else"}
+
+
+def foreign_resources():
+    return {"exp1-qr": {"kind": "qr", "labels": dict(FOREIGN), "state": "ACTIVE", "node": "exp1"},
+            "exp1": {"kind": "vm", "labels": dict(FOREIGN), "state": "READY"}}
+
+
+def launch_with(pricing, cloud, fake_clock, spawn=None, wait=True, **kw):
+    spec, quote, plan = TestLaunchExecution().setup_plan(pricing, **kw)
+    out = iac.execute_launch(plan, spec, quote, cloud, spawn or (lambda a, l: 7), fake_clock.sleep, fake_clock, wait=wait)
+    return out, plan
+
+
+def settled_only(out):
+    rows = rows_of("settled", out["run_id"])
+    assert len(rows) == 1
+    return rows[0]
+
+
+class TestOwnershipLabel:
+    def test_create_carries_run_scoped_label_valid_for_gcp(self, pricing, fake_clock):
+        cloud = OwnedCloud()
+        out, plan = launch_with(pricing, cloud, fake_clock, wait=False)
+        create = cloud.calls[0]
+        labels = [a for a in create if a.startswith("--labels=")]
+        assert len(labels) == 1
+        pairs = dict(p.split("=", 1) for p in labels[0][len("--labels="):].split(","))
+        assert pairs[iac.OWNER_LABEL] == out["run_id"] and out["owner_label"] == "%s=%s" % (iac.OWNER_LABEL, out["run_id"])
+        assert pairs["ttl-min"] == "60" and pairs["tpu-iac"] == "1"
+        assert re.fullmatch(r"[a-z0-9_-]{1,63}", pairs[iac.OWNER_LABEL]) and re.fullmatch(r"[a-z][a-z0-9_-]{0,62}", iac.OWNER_LABEL)
+        assert cloud.resources["exp1-qr"]["labels"][iac.OWNER_LABEL] == out["run_id"]
+        assert plan["create_argv"] != create and not any(iac.OWNER_LABEL in a for a in plan["create_argv"])
+
+    def test_direct_mode_create_carries_label_too(self, pricing, fake_clock):
+        cloud = OwnedCloud()
+        out, _ = launch_with(pricing, cloud, fake_clock, wait=False, mode="direct")
+        assert "tpu-vm" in cloud.calls[0] and "%s=%s" % (iac.OWNER_LABEL, out["run_id"]) in " ".join(cloud.calls[0])
+
+    def test_label_added_when_argv_has_none_and_bad_run_id_refused(self):
+        assert iac.with_owner_label(["a", "b"], "abc") == ["a", "b", "--labels=%s=abc" % iac.OWNER_LABEL]
+        for bad in ("", "UPPER", "has space", "x" * 64):
+            with pytest.raises(iac.Refusal):
+                iac.with_owner_label(["a"], bad)
+
+    @pytest.mark.parametrize("rc,err,expected", [
+        (1, "ERROR: ALREADY_EXISTS: queuedResources/x already exists", "collision"),
+        (1, "Resource 'x' already exists", "collision"),
+        (1, "UNAUTHENTICATED: expired", "auth"),
+        (1, "PERMISSION_DENIED: caller lacks tpu.nodes.create", "auth"),
+        (124, "timeout", "ambiguous"),
+        (1, "HTTPError 503 backend", "ambiguous"),
+        (1, "Connection reset by peer", "ambiguous"),
+        (1, "something unrecognized", "ambiguous"),
+        (1, "Quota 'TPUV6E' exceeded", "rejected"),
+        (1, "INVALID_ARGUMENT: bad accelerator", "rejected"),
+        (127, "gcloud not found", "rejected"),
+    ])
+    def test_failure_classification(self, rc, err, expected):
+        assert iac.classify_create_failure(rc, err) == expected
+
+
+class TestOwnershipGatedCleanup:
+    def test_already_exists_with_foreign_owner_is_never_deleted(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(1, "", "ERROR: ALREADY_EXISTS: queuedResources/exp1-qr already exists"), resources=foreign_resources())
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert out["ok"] is False and out["submitted"] is False and out["create_failure"] == "collision"
+        assert cloud.deletes == []
+        assert set(cloud.resources) == {"exp1-qr", "exp1"} and cloud.resources["exp1"]["labels"] == FOREIGN
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "settled"]
+        settled = settled_only(out)
+        # our own request was refused and the live labels prove the resource is not ours: nothing was provisioned
+        assert settled["usage"] == "confirmed_zero" and settled["actual_est_usd"] == 0.0 and settled["reason"] == "launch_failed"
+        assert [o["owner"] for o in out["teardown"]["ownership"]] == ["foreign", "foreign"] and out["teardown"]["confirmed_gone"] is False
+
+    def test_already_exists_with_unreadable_owner_keeps_reservation_open(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(1, "", "ALREADY_EXISTS"), resources=foreign_resources(), describe_error="HTTPError 503 unavailable")
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert cloud.deletes == []
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "teardown_unconfirmed"]
+        assert [r["run_id"] for r in iac.open_reservations(iac.ledger_read())] == [out["run_id"]]
+
+    def test_timeout_with_owned_active_resource_is_cleaned_up(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(124, "", "timeout"), lands=True)
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert out["create_failure"] == "ambiguous" and out["ok"] is False
+        assert [delete_kind(c) for c in cloud.deletes] == ["qr", "vm"]
+        assert len(cloud.deletes) == 2 and cloud.resources == {}
+        assert out["teardown"]["confirmed_gone"] is True
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "settled"]
+        settled = settled_only(out)
+        # it was ACTIVE when found, so it is billed (never $0) and never claimed as confirmed zero
+        assert settled["usage"] == "observed" and settled["reached_ready"] is True and settled["billed_s"] == iac.MIN_BILLED_S
+
+    def test_timeout_with_foreign_resource_deletes_nothing_and_stays_unresolved(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(124, "", "timeout"), resources=foreign_resources())
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert cloud.deletes == []
+        assert set(cloud.resources) == {"exp1-qr", "exp1"}
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "teardown_unconfirmed"]
+        row = rows_of("teardown_unconfirmed", out["run_id"])[0]
+        assert row["create_failure"] == "ambiguous" and row["armed"] is False
+        assert [o["owner"] for o in row["ownership"]] == ["foreign", "foreign"]
+        assert [r["run_id"] for r in iac.open_reservations(iac.ledger_read())] == [out["run_id"]]
+
+    def test_timeout_with_nothing_visible_yet_stays_open_because_create_may_still_land(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(124, "", "timeout"))
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert cloud.deletes == []
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "teardown_unconfirmed"]
+        assert out["teardown"]["confirmed_gone"] is True  # absent now, yet not proof the request was refused
+
+    def test_auth_failure_deletes_nothing(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(1, "", "UNAUTHENTICATED: auth expired"), resources=foreign_resources(),
+                           describe_error="UNAUTHENTICATED: auth expired")
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert out["create_failure"] == "auth" and cloud.deletes == []
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "teardown_unconfirmed"]
+        assert set(cloud.resources) == {"exp1-qr", "exp1"}
+
+    def test_definite_rejection_with_confirmed_absence_settles_zero(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(1, "", "Quota 'TPUV6E' exceeded"))
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert out["create_failure"] == "rejected" and out["teardown"]["confirmed_gone"] is True
+        assert cloud.deletes == []
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "settled"]
+        settled = settled_only(out)
+        assert settled["usage"] == "confirmed_zero" and settled["actual_est_usd"] == 0.0 and settled["reached_ready"] is False
+
+    def test_definite_rejection_with_foreign_resource_settles_zero_without_touching_it(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(1, "", "INVALID_ARGUMENT: nope"), resources=foreign_resources())
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert cloud.deletes == [] and set(cloud.resources) == {"exp1-qr", "exp1"}
+        assert settled_only(out)["usage"] == "confirmed_zero"
+
+    def test_rejection_yet_owned_resource_exists_is_deleted_and_not_called_zero(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(1, "", "ERROR: operation failed after submit: INVALID_ARGUMENT"), lands=True)
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert len(cloud.deletes) == 2 and cloud.resources == {}
+        assert settled_only(out)["usage"] != "confirmed_zero"
+
+    def test_rejection_with_unreadable_describe_stays_open(self, pricing, fake_clock):
+        cloud = OwnedCloud(create=iac.Proc(1, "", "Quota exceeded"), describe_error="HTTPError 503 unavailable")
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert cloud.deletes == [] and rows_of("settled") == []
+        assert rows_of("teardown_unconfirmed", out["run_id"])[0]["create_failure"] == "rejected"
+
+    def test_exception_during_create_is_ambiguous_and_never_deletes_foreign(self, pricing, fake_clock):
+        cloud = OwnedCloud(resources=foreign_resources(), raise_on_create=KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            launch_with(pricing, cloud, fake_clock)
+        assert cloud.deletes == [] and set(cloud.resources) == {"exp1-qr", "exp1"}
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "teardown_unconfirmed"]
+
+    def test_exception_during_create_cleans_up_owned_resource(self, pricing, fake_clock):
+        class Landed(OwnedCloud):
+            def __call__(self, args, timeout=300):
+                if "create" in args:
+                    self.provision(args)
+                    self.calls.append(list(args))
+                    raise KeyboardInterrupt()
+                return super().__call__(args, timeout)
+
+        cloud = Landed()
+        with pytest.raises(KeyboardInterrupt):
+            launch_with(pricing, cloud, fake_clock)
+        assert len(cloud.deletes) == 2 and cloud.resources == {}
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "settled"]
+
+    def test_accepted_create_then_watchdog_spawn_failure_still_cleans_up(self, pricing, fake_clock):
+        cloud = OwnedCloud()
+
+        def boom(argv, log):
+            raise OSError("cannot spawn watchdog")
+
+        with pytest.raises(OSError):
+            launch_with(pricing, cloud, fake_clock, spawn=boom, wait=False)
+        assert [delete_kind(c) for c in cloud.deletes] == ["qr", "vm"] and cloud.resources == {}
+        assert [r["event"] for r in iac.ledger_read()] == ["reserved", "settled"]
+        settled = rows_of("settled")[0]
+        assert settled["reason"] == "launch_failed" and settled["usage"] == "unobserved" and settled["actual_est_usd"] == 0.0
+
+    def test_accepted_create_with_failed_poll_cleans_up_by_name(self, pricing, fake_clock):
+        cloud = OwnedCloud()
+
+        class Failed(OwnedCloud):
+            def __call__(self, args, timeout=300):
+                res = super().__call__(args, timeout)
+                if "describe" in args and "queued-resources" in args and res.rc == 0 and "--format=value(state.state)" in " ".join(args):
+                    return iac.Proc(0, "FAILED", "")
+                return res
+
+        cloud = Failed()
+        out, _ = launch_with(pricing, cloud, fake_clock)
+        assert out["outcome"] == "failed" and len(cloud.deletes) == 2 and cloud.resources == {}
+        assert settled_only(out)["usage"] == "unobserved"
+
+
 class TestLedgerLocking:
     def test_mark_ready_idempotent_and_ignores_settled_or_unknown(self, pricing):
         reserve_run(pricing, "r-exp1")

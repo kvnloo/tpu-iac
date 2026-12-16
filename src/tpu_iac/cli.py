@@ -71,6 +71,20 @@ AUTH_NET_MARKERS = (
     "Connection", "SSL", "gcloud not found", "HTTPError 5", "Internal error", "RESOURCE_EXHAUSTED",
 )
 NOT_FOUND_MARKERS = ("NOT_FOUND", "was not found", "HTTPError 404", "does not exist")
+# Immutable per-run ownership label. Every QR/VM a launch submits carries it, and nothing found after a failed or
+# ambiguous submission is deleted unless the live resource carries this run's value.
+OWNER_LABEL = "tpu-iac-run-id"
+LABEL_VALUE_RE = re.compile(r"^[a-z0-9_-]{1,63}$")
+CREATE_COLLISION_MARKERS = ("ALREADY_EXISTS", "already exists")
+CREATE_AUTH_MARKERS = ("UNAUTHENTICATED", "PERMISSION_DENIED", "Reauthentication", "reauthenticate", "401", "403")
+CREATE_AMBIGUOUS_MARKERS = (
+    "timeout", "timed out", "DEADLINE_EXCEEDED", "UNAVAILABLE", "Connection", "Could not resolve host", "SSL",
+    "HTTPError 5", "Internal error",
+)
+CREATE_REJECT_MARKERS = (
+    "quota", "Quota", "RESOURCE_EXHAUSTED", "INVALID_ARGUMENT", "FAILED_PRECONDITION", "OUT_OF_RANGE",
+    "unrecognized arguments", "Invalid value", "invalid choice",
+)
 
 
 class Refusal(Exception):
@@ -406,6 +420,112 @@ def delete_targets(project: str, zone: str, qr: Optional[str], node: Optional[st
     checked = [s for s in (result["qr"], result["vm"]) if s is not None]
     result["confirmed_gone"] = bool(checked) and all(s == "GONE" for s in checked)
     return result
+
+
+def classify_create_failure(rc: int, err: str) -> str:
+    """Sort a nonzero create result: collision / auth / ambiguous / rejected.
+
+    ``collision`` (ALREADY_EXISTS) means the name was taken by someone else's resource. ``auth`` means the request
+    was refused for credentials. ``rejected`` is an explicit API refusal (quota, bad argument) or a call that never
+    left the machine. ``ambiguous`` is a transport failure or timeout (or anything unrecognized): the request may
+    still have been accepted, so nothing is assumed about what exists.
+    """
+    if rc == 127:
+        return "rejected"
+    if any(marker in err for marker in CREATE_COLLISION_MARKERS):
+        return "collision"
+    if any(marker in err for marker in CREATE_AUTH_MARKERS):
+        return "auth"
+    if rc == 124 or any(marker in err for marker in CREATE_AMBIGUOUS_MARKERS):
+        return "ambiguous"
+    if any(marker in err for marker in CREATE_REJECT_MARKERS):
+        return "rejected"
+    return "ambiguous"
+
+
+def with_owner_label(argv: Sequence[str], run_id: str) -> List[str]:
+    """Return ARGV with the ownership label appended to its --labels value (added when absent)."""
+    if not LABEL_VALUE_RE.match(run_id or ""):
+        raise Refusal("run id %r is not a valid GCP label value" % run_id, "bad_run_id")
+    owner = "%s=%s" % (OWNER_LABEL, run_id)
+    out: List[str] = []
+    found = False
+    for arg in argv:
+        if arg.startswith("--labels="):
+            arg = arg + "," + owner
+            found = True
+        out.append(arg)
+    if not found:
+        out.append("--labels=" + owner)
+    return out
+
+
+def inspect_ownership(kind: str, project: str, zone: str, name: str, run_id: str, gcloud: Optional[Callable[..., Proc]] = None) -> Dict[str, Any]:
+    """Read-only look at one resource: does it exist, and does it carry THIS run's ownership label?
+
+    ``owner`` is ``ours`` (label matches), ``foreign`` (readable labels without our value), ``absent`` (confirmed
+    NOT_FOUND) or ``unknown`` (auth/network error or unreadable output; never treated as absent or as ours).
+    """
+    gcloud = gcloud or run_gcloud
+    base = ["compute", "tpus", "queued-resources" if kind == "qr" else "tpu-vm", "describe", name]
+    proc = gcloud(base + ["--project=" + project, "--zone=" + zone, "--format=json"], 120)
+    status = classify_describe(proc.rc, proc.err)
+    info: Dict[str, Any] = {"kind": kind, "name": name, "status": status, "owner": "absent" if status == "GONE" else "unknown", "state": None}
+    if status != "EXISTS":
+        return info
+    try:
+        data = json.loads(proc.out or "")
+    except ValueError:
+        return info
+    if not isinstance(data, dict):
+        return info
+    labels: Dict[str, Any] = {}
+    if isinstance(data.get("labels"), dict):
+        labels.update(data["labels"])
+    specs = (data.get("tpu") or {}).get("nodeSpec") if isinstance(data.get("tpu"), dict) else None
+    if isinstance(specs, list) and specs and isinstance(specs[0], dict) and isinstance(specs[0].get("node"), dict):
+        node_labels = specs[0]["node"].get("labels")
+        if isinstance(node_labels, dict):
+            labels.update(node_labels)
+    state = data.get("state")
+    info["state"] = state.get("state") if isinstance(state, dict) else (state if isinstance(state, str) else None)
+    info["owner"] = "ours" if labels.get(OWNER_LABEL) == run_id else "foreign"
+    return info
+
+
+def resolve_unaccepted_create(plan: Dict[str, Any], run_id: str, failure: str, gcloud: Optional[Callable[..., Proc]] = None) -> Dict[str, Any]:
+    """After a create that was not accepted (rejected, collision, auth or ambiguous), clean up ONLY what this run owns.
+
+    Every resource under the planned names is inspected first; only one whose live labels carry this run's ownership
+    label is deleted. Foreign or unreadable resources are never touched. ``settle`` is None to keep the reservation open,
+    else the ``ledger_settle`` keyword arguments to close it. Zero is only confirmed for an explicit rejection (or
+    collision/auth refusal) when every planned name is either confirmed absent or verified foreign.
+    """
+    gcloud = gcloud or run_gcloud
+    project, zone = plan["project"], plan["zone"]
+    targets = ([("qr", plan["qr"])] if plan["qr"] else []) + [("vm", plan["node"])]
+    seen = [inspect_ownership(kind, project, zone, name, run_id, gcloud) for kind, name in targets]
+    owned = {t["kind"] for t in seen if t["owner"] == "ours"}
+    deletion = None
+    if owned:
+        deletion = delete_targets(project, zone, plan["qr"] if "qr" in owned else None, plan["node"] if "vm" in owned else None, gcloud)
+    unknown = any(t["status"] == "UNKNOWN" or (t["status"] == "EXISTS" and t["owner"] == "unknown") for t in seen)
+    cleaned = deletion is not None and deletion["confirmed_gone"]
+    resolved = not unknown and (deletion is None or cleaned)
+    teardown: Dict[str, Any] = {"qr": None, "vm": None, "errors": list(deletion["errors"]) if deletion else []}
+    for t in seen:
+        teardown[t["kind"]] = (deletion or {}).get(t["kind"]) or t["status"]
+    teardown["confirmed_gone"] = all(teardown[t["kind"]] == "GONE" for t in seen)
+    teardown["ownership"] = [{"kind": t["kind"], "name": t["name"], "status": t["status"], "owner": t["owner"]} for t in seen]
+    settle: Optional[Dict[str, Any]] = None
+    if resolved:
+        observed = any(t["owner"] == "ours" and t["state"] in QR_OK for t in seen)
+        if failure == "ambiguous":
+            if cleaned:
+                settle = {"confirmed_zero": False, "observed_active": observed}
+        else:
+            settle = {"confirmed_zero": deletion is None, "observed_active": observed}
+    return {"teardown": teardown, "settle": settle}
 
 
 def ledger_append(record: Dict[str, Any], path: Optional[Any] = None) -> None:
@@ -1035,16 +1155,19 @@ def execute_launch(
     ledger_reserve(quote, run)
     atomic_write(Path(plan["startup_path"]), plan["startup_script"], 0o700)
     result: Dict[str, Any] = {"run_id": run["run_id"], "name": plan["node"], "qr": plan["qr"], "state": None, "ok": False,
-                              "ready": False, "submitted": False}
+                              "ready": False, "submitted": False, "owner_label": "%s=%s" % (OWNER_LABEL, run["run_id"])}
     armed = False
     keep = False
-    create_failed = False
+    # "ambiguous" until the create call returns: an interrupt or exception mid-call may have been accepted.
+    submission = "ambiguous"
     try:
-        created = gcloud(plan["create_argv"], 900)
+        created = gcloud(with_owner_label(plan["create_argv"], run["run_id"]), 900)
         if created.rc != 0:
-            create_failed = True
+            submission = classify_create_failure(created.rc, created.err)
+            result["create_failure"] = submission
             result["error"] = "create failed rc=%s: %s" % (created.rc, created.err.strip()[:300])
             return result
+        submission = "accepted"
         result["submitted"] = True
         deadline = clock() + plan["deadline_s"]
         pid = spawn(watchdog_argv(plan, run["run_id"], deadline), state_dir() / "watchdog" / (plan["name"] + ".log"))
@@ -1068,16 +1191,28 @@ def execute_launch(
             keep = True
         return result
     finally:
-        if not keep:
+        if not keep and submission == "accepted":
+            # The create was accepted, so the resource is ours by construction: delete by name and verify.
             cleanup = delete_targets(plan["project"], plan["zone"], plan["qr"], plan["node"], gcloud)
             result["teardown"] = cleanup
             if cleanup["confirmed_gone"]:
-                # Zero is only *confirmed* when the create call itself was rejected; any accepted create may have run.
-                ledger_settle(plan["node"], "launch_failed", run_id=run["run_id"], confirmed_zero=create_failed)
+                # An accepted create may have run, so it is never confirmed zero.
+                ledger_settle(plan["node"], "launch_failed", run_id=run["run_id"], confirmed_zero=False)
             else:
                 # Never close a reservation on an unconfirmed deletion, armed or not: the resource may still be billing.
                 ledger_append({"event": "teardown_unconfirmed", "run_id": run["run_id"], "ts": iso(utcnow()), "name": plan["node"],
                                "armed": armed, "reason": "launch_failed"})
+        elif not keep:
+            # Rejected, collision, auth or ambiguous: the name may belong to someone else. Delete only resources whose
+            # live labels carry this run's ownership label; keep the reservation open whenever ownership is unresolved.
+            outcome = resolve_unaccepted_create(plan, run["run_id"], submission, gcloud)
+            result["teardown"] = outcome["teardown"]
+            if outcome["settle"] is not None:
+                ledger_settle(plan["node"], "launch_failed", run_id=run["run_id"], **outcome["settle"])
+            else:
+                ledger_append({"event": "teardown_unconfirmed", "run_id": run["run_id"], "ts": iso(utcnow()), "name": plan["node"],
+                               "armed": armed, "reason": "launch_failed", "create_failure": submission,
+                               "ownership": outcome["teardown"]["ownership"]})
 
 
 def audit_live(
