@@ -25,6 +25,7 @@ TPU_IAC_PRICING (pricing file override), TPU_IAC_CREDIT_EXPIRY (optional ISO tim
 """
 from __future__ import annotations
 
+
 import argparse
 import datetime as dt
 import fcntl
@@ -42,6 +43,14 @@ import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+try:
+    from . import feedback
+except ImportError:  # standalone spec_from_file_location load
+    import importlib.util as _ilu
+    _fb_spec = _ilu.spec_from_file_location("tpu_iac_feedback", str(Path(__file__).resolve().parent / "feedback.py"))
+    feedback = _ilu.module_from_spec(_fb_spec)  # type: ignore[assignment]
+    assert _fb_spec and _fb_spec.loader
+    _fb_spec.loader.exec_module(feedback)
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 EXIT_OK = 0
@@ -1762,6 +1771,63 @@ def cmd_roi(args: argparse.Namespace) -> int:
     return EXIT_OK if report["ok"] else EXIT_REFUSED
 
 
+
+def cmd_feedback_receipt(args: argparse.Namespace) -> int:
+    metrics: Dict[str, Any] = {}
+    if args.metrics_json:
+        mp = Path(args.metrics_json)
+        raw = mp.read_text(encoding="utf-8") if mp.is_file() else args.metrics_json
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise Refusal("invalid_metrics", "--metrics-json must decode to a JSON object")
+        metrics = parsed
+    try:
+        receipt = feedback.build_observation_receipt(
+            run_id=args.run_id,
+            theory_id=args.theory_id,
+            round_index=int(args.round),
+            zone=args.zone,
+            accelerator=args.accelerator,
+            spot=not bool(args.non_spot),
+            wall_sec=float(args.wall_sec),
+            uncapped_cost_usd=float(args.cost_usd),
+            budget_cap_usd=float(args.budget_cap_usd),
+            teardown_verified_zero=bool(args.teardown_verified_zero),
+            not_found_readings=int(args.not_found_readings),
+            gamma_violations=int(args.gamma_violations),
+            heldout_lift=float(args.heldout_lift),
+            metrics=metrics,
+            artifact_uri=args.artifact_uri or "",
+        )
+    except ValueError as exc:
+        raise Refusal("invalid_feedback_args", str(exc)) from exc
+
+    if args.ledger_out:
+        feedback.append_observation_receipt(Path(args.ledger_out), receipt)
+
+    if args.json:
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+    else:
+        status = "ELIGIBLE" if receipt["promotion_eligible"] else "HOLD"
+        print(
+            "AODL_OBSERVATION[%s] run=%s theory=%s round=%d lift=%+.4f cost=$%.4f/$%.2f teardown_zero=%s hint=%s"
+            % (
+                status,
+                receipt["run_id"],
+                receipt["theory_id"],
+                receipt["round_index"],
+                receipt["heldout_lift"],
+                receipt["uncapped_cost_usd"],
+                receipt["budget_cap_usd"],
+                receipt["teardown_verified_zero"],
+                receipt["next_round_hint"],
+            )
+        )
+    if args.strict and not receipt["promotion_eligible"]:
+        return 2
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tpu-iac", description="Fail-closed Cloud TPU Spot and Queued Resource IaC engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1887,6 +1953,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-validated-per-usd")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_roi)
+
+    p = sub.add_parser("feedback-receipt", help="emit fail-closed aodl.tpu_observation.v1 receipt for AODL loops")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--theory-id", required=True)
+    p.add_argument("--round", type=int, default=0)
+    p.add_argument("--zone", required=True)
+    p.add_argument("--accelerator", required=True)
+    p.add_argument("--non-spot", action="store_true")
+    p.add_argument("--wall-sec", type=float, default=0.0)
+    p.add_argument("--cost-usd", type=float, default=0.0)
+    p.add_argument("--budget-cap-usd", type=float, default=10.0)
+    p.add_argument("--teardown-verified-zero", action="store_true")
+    p.add_argument("--not-found-readings", type=int, default=0)
+    p.add_argument("--gamma-violations", type=int, default=0)
+    p.add_argument("--heldout-lift", type=float, default=0.0)
+    p.add_argument("--metrics-json", help="path to metrics JSON file or inline JSON object")
+    p.add_argument("--artifact-uri", default="")
+    p.add_argument("--ledger-out", help="optional JSONL file to flock-append the receipt")
+    p.add_argument("--strict", action="store_true", help="exit 2 when promotion_eligible is false")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_feedback_receipt)
     return parser
 
 
