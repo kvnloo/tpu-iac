@@ -31,8 +31,9 @@ Exit codes: 0 ok, 1 runtime error, 2 refused, 3 over ceiling, 4 timeout.
 `credit_expiry` is `null` by default: no clamp. To enforce `queue_wait + ttl <= credit_expiry` (and clamp `--valid-until-duration`), set it any of three ways, highest precedence first:
 
 ```bash
-tpu-iac plan ... --credit-expiry 2026-12-20T23:59:00Z
-export TPU_IAC_CREDIT_EXPIRY=2026-12-20T23:59:00Z
+# Use only a verified grant timestamp in UTC (YYYY-MM-DDTHH:MM:SSZ).
+tpu-iac plan ... --credit-expiry "${VERIFIED_EXPIRY_UTC:?verify grant first}"
+export TPU_IAC_CREDIT_EXPIRY="${VERIFIED_EXPIRY_UTC:?verify grant first}"
 # or set "credit_expiry" in your own pricing file: TPU_IAC_PRICING=/path/pricing.json (or --pricing)
 ```
 

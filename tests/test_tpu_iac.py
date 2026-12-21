@@ -24,7 +24,7 @@ sys.path.insert(0, str(SRC))
 from tpu_iac import cli as iac  # noqa: E402
 
 NOW = dt.datetime(2026, 12, 15, 8, 0, tzinfo=dt.timezone.utc)
-EXPIRY = iac.parse_time("2026-12-20T23:59:00Z")
+EXPIRY = iac.parse_time("2026-12-19T23:59:00Z")
 
 
 @pytest.fixture(autouse=True)
@@ -237,12 +237,12 @@ class TestPreflight:
         assert "valid_until_mutex" in codes(r)
 
     def test_credit_expiry_queue_plus_ttl(self, pricing):
-        late = iac.parse_time("2026-12-20T22:00:00Z")
+        late = iac.parse_time("2026-12-19T22:00:00Z")
         r = iac.preflight_checks(make_spec(ttl_min=100, valid_until_duration="30m"), pricing, late, EXPIRY)
         assert "credit_expiry" in codes(r)
 
     def test_credit_expiry_ok_when_it_fits(self, pricing):
-        late = iac.parse_time("2026-12-20T20:00:00Z")
+        late = iac.parse_time("2026-12-19T20:00:00Z")
         r = iac.preflight_checks(make_spec(ttl_min=100, valid_until_duration="30m"), pricing, late, EXPIRY)
         assert "credit_expiry" not in codes(r)
 
@@ -295,11 +295,11 @@ class TestPreflight:
         assert "smoke_failed" in out.stdout
 
     def test_now_override_only_with_dry_run(self):
-        late = "2026-12-20T23:50:00Z"
-        dry = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "30", "--now", late, "--credit-expiry", "2026-12-20T23:59:00Z", "--dry-run", "--json")
+        late = "2026-12-19T23:50:00Z"
+        dry = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "30", "--now", late, "--credit-expiry", "2026-12-19T23:59:00Z", "--dry-run", "--json")
         assert dry.returncode == iac.EXIT_REFUSED
         assert "credit_expir" in dry.stdout
-        live = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "30", "--now", late, "--credit-expiry", "2026-12-20T23:59:00Z", "--json")
+        live = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "30", "--now", late, "--credit-expiry", "2026-12-19T23:59:00Z", "--json")
         assert "--now ignored" in live.stdout
 
 
@@ -339,7 +339,7 @@ class TestRawGcloudCommand:
         assert "not_tpu_create" in codes(self.run(pricing, "gcloud compute instances create foo --spot"))
 
     def test_credit_expiry_with_duration(self, pricing):
-        late = iac.parse_time("2026-12-20T22:50:00Z")
+        late = iac.parse_time("2026-12-19T22:50:00Z")
         assert "credit_expiry" in codes(self.run(pricing, self.GOOD, late))
 
     def test_cli_cmd_flag(self):
@@ -368,7 +368,7 @@ class TestPlan:
         assert "--node-id=exp1" in argv
 
     def test_wait_clamped_to_remaining_credit(self, pricing):
-        late = iac.parse_time("2026-12-20T23:00:00Z")
+        late = iac.parse_time("2026-12-19T23:00:00Z")
         p = self.plan(pricing, now=late, ttl_min=30)
         assert p["wait_clamped"] is True
         assert p["effective_wait_min"] < p["requested_wait_min"]
@@ -381,7 +381,7 @@ class TestPlan:
         assert p["wait_clamped"] is False
 
     def test_no_room_refused(self, pricing):
-        late = iac.parse_time("2026-12-20T23:00:00Z")
+        late = iac.parse_time("2026-12-19T23:00:00Z")
         r = iac.preflight_checks(make_spec(ttl_min=59), pricing, late, EXPIRY, clamp_wait=True)
         assert "credit_expiry" in codes(r)
 
@@ -2221,7 +2221,7 @@ class TestShellLib:
 
 
 class TestCreditExpiryConfig:
-    ARGS = ("plan", "--name", "ce1", "--type", "v6e-8", "--ttl-min", "30", "--now", "2026-12-20T23:00:00Z", "--json")
+    ARGS = ("plan", "--name", "ce1", "--type", "v6e-8", "--ttl-min", "30", "--now", "2026-12-19T23:00:00Z", "--json")
 
     def test_bundled_default_is_null(self, pricing):
         assert pricing["credit_expiry"] is None
@@ -2235,7 +2235,7 @@ class TestCreditExpiryConfig:
         assert plan["effective_wait_min"] == 30 and plan["wait_clamped"] is False
 
     def test_flag_clamps_wait(self):
-        out = run_cli(*self.ARGS, "--credit-expiry", "2026-12-20T23:59:00Z")
+        out = run_cli(*self.ARGS, "--credit-expiry", "2026-12-19T23:59:00Z")
         assert out.returncode == 0, out.stderr
         plan = json.loads(out.stdout)
         assert plan["wait_clamped"] is True
@@ -2244,18 +2244,18 @@ class TestCreditExpiryConfig:
         assert not any(a.startswith("--valid-until-time") for a in plan["create_argv"])
 
     def test_env_clamps_wait(self):
-        out = run_cli(*self.ARGS, env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-20T23:59:00Z"})
+        out = run_cli(*self.ARGS, env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-19T23:59:00Z"})
         plan = json.loads(out.stdout)
-        assert plan["wait_clamped"] is True and plan["credit_expiry"] == "2026-12-20T23:59:00Z"
+        assert plan["wait_clamped"] is True and plan["credit_expiry"] == "2026-12-19T23:59:00Z"
 
     def test_flag_beats_env(self):
-        out = run_cli(*self.ARGS, "--credit-expiry", "2027-01-01T00:00:00Z", env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-20T23:59:00Z"})
+        out = run_cli(*self.ARGS, "--credit-expiry", "2027-01-01T00:00:00Z", env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-19T23:59:00Z"})
         plan = json.loads(out.stdout)
         assert plan["credit_expiry"] == "2027-01-01T00:00:00Z" and plan["wait_clamped"] is False
 
     def test_expiry_too_close_refused(self):
-        out = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "90", "--now", "2026-12-20T23:00:00Z",
-                      "--dry-run", "--json", env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-20T23:59:00Z"})
+        out = run_cli("preflight", "--type", "v6e-8", "--zone", "us-south1-a", "--ttl-min", "90", "--now", "2026-12-19T23:00:00Z",
+                      "--dry-run", "--json", env={"TPU_IAC_CREDIT_EXPIRY": "2026-12-19T23:59:00Z"})
         assert out.returncode == iac.EXIT_REFUSED
         assert "credit_expiry" in out.stdout
 
@@ -2265,7 +2265,7 @@ class TestCreditExpiryConfig:
 
     def test_pricing_file_expiry_still_honored(self, tmp_path):
         data = json.loads(PRICING_FILE.read_text(encoding="utf-8"))
-        data["credit_expiry"] = "2026-12-20T23:59:00Z"
+        data["credit_expiry"] = "2026-12-19T23:59:00Z"
         custom = tmp_path / "p.json"
         custom.write_text(json.dumps(data), encoding="utf-8")
         out = run_cli(*self.ARGS, "--pricing", str(custom))
