@@ -19,6 +19,7 @@ Prices live in `src/tpu_iac/pricing.json`, never in code. Run `tpu-iac refresh-p
 
 - Spot only, `--internal-ips` only, `ttl-min` label in 1..240.
 - Unknown family, unknown region and known capacity/price trap regions are refused (exit 2). `--allow-expensive-zone` overrides a trap.
+- The CLI always excludes `asia-northeast1`, `europe-west4` and `us-east5` from quotes and placement for every TPU family. Neither `--allow-expensive-zone` nor custom pricing can override these exclusions. Custom pricing can exclude additional regions with `"status": "forbidden"`.
 - Cost is `rate x chips x ttl_min / 60 + transfer`, **uncapped**. A ceiling flags it (exit 3); the number is never clipped.
 - Default launch is a Queued Resource with `--valid-until-duration`. `--valid-until-time` is never emitted, and supplying both is refused (the gcloud `SetValidInterval` mutex).
 - `--smoke-cmd` runs locally before any cloud call; a non-zero exit is fatal and costs $0.

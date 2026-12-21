@@ -243,8 +243,13 @@ class TestFactoryRoi:
         assert body["tpu_compute_usd"] == quote["compute_usd"]
         assert body["all_in_offline_cost_usd"] == pytest.approx(quote["compute_usd"] + 1)
 
+    def test_pricing_path_refuses_forbidden_region(self, capsys):
+        argv = ["roi", "--accelerator", "v6e-8", "--zone", "us-east5-a", "--ttl-min", "10", "--allow-expensive-zone"]
+        code, _, err = run(capsys, *argv)
+        assert code == iac.EXIT_REFUSED and "forbidden_region" in err
+
     def test_pricing_path_keeps_trap_region_guard(self, capsys):
-        argv = ["roi", "--accelerator", "v6e-8", "--zone", "us-east5-a", "--ttl-min", "10"]
+        argv = ["roi", "--accelerator", "v5litepod-8", "--zone", "us-south1-a", "--ttl-min", "10"]
         code, _, err = run(capsys, *argv)
         assert code == iac.EXIT_REFUSED and "trap_region" in err
         assert run(capsys, *argv, "--allow-expensive-zone")[0] == 0

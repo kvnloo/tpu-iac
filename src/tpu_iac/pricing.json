@@ -61,7 +61,7 @@
         "spot_sku": "7270-1ACC-32F4",
         "ondemand": 2.7,
         "ondemand_sku": "C4E3-1652-BF17",
-        "status": "trap",
+        "status": "forbidden",
         "queueing_supported": true,
         "reason": "3.52x the cheapest v6e spot rate"
       },
@@ -70,7 +70,7 @@
         "spot_sku": "1966-3CD9-ADA4",
         "ondemand": 2.97,
         "ondemand_sku": "5682-23F1-7895",
-        "status": "trap",
+        "status": "forbidden",
         "queueing_supported": true,
         "reason": "3.88x the cheapest v6e spot rate"
       },
@@ -79,7 +79,7 @@
         "spot_sku": "A18F-4F6E-D3EA",
         "ondemand": 3.24,
         "ondemand_sku": "D45A-993A-C7F1",
-        "status": "trap",
+        "status": "forbidden",
         "queueing_supported": true,
         "reason": "4.23x the cheapest v6e spot rate"
       }
@@ -114,7 +114,7 @@
         "spot_sku": "400F-DBE6-6CD4",
         "ondemand": 1.2,
         "ondemand_sku": "9CAE-F3E0-6D67",
-        "status": "trap",
+        "status": "forbidden",
         "queueing_supported": true,
         "reason": "empty v5e quota in us-east5"
       },
@@ -131,7 +131,7 @@
         "spot_sku": "5930-1CE2-BA7B",
         "ondemand": 1.56,
         "ondemand_sku": "6F35-2B43-18B4",
-        "status": "trap",
+        "status": "forbidden",
         "queueing_supported": true,
         "reason": "cross-region egress and 1.99x the cheapest v5e spot rate"
       },
@@ -149,7 +149,7 @@
         "spot_sku": "6FE4-5CA7-77BD",
         "ondemand": 1.54104,
         "ondemand_sku": "1854-9C76-15CC",
-        "status": "trap",
+        "status": "forbidden",
         "queueing_supported": false,
         "reason": "GCP code 3: queueing unsupported, and high cross-region egress"
       }
@@ -169,7 +169,7 @@
         "spot_sku": "A2CD-C5B3-BD91",
         "ondemand": 5.20101,
         "ondemand_sku": "71E8-0611-EDB2",
-        "status": "ok",
+        "status": "forbidden",
         "queueing_supported": true
       },
       "us-south1": {
@@ -209,7 +209,7 @@
         "spot_sku": "9D2D-97D0-2314",
         "ondemand": 4.2525,
         "ondemand_sku": "C2E4-3E67-7F31",
-        "status": "trap",
+        "status": "forbidden",
         "queueing_supported": true,
         "reason": "1.35x the proven v5p spot rate"
       },
@@ -218,7 +218,7 @@
         "spot_sku": "DAAB-F936-EB8E",
         "ondemand": 4.2,
         "ondemand_sku": "7E40-7406-3045",
-        "status": "trap",
+        "status": "forbidden",
         "queueing_supported": true,
         "reason": "1.38x the proven v5p spot rate"
       }

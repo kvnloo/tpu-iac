@@ -51,7 +51,7 @@ except ImportError:  # standalone spec_from_file_location load
     feedback = _ilu.module_from_spec(_fb_spec)  # type: ignore[assignment]
     assert _fb_spec and _fb_spec.loader
     _fb_spec.loader.exec_module(feedback)
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -62,6 +62,8 @@ EXIT_TIMEOUT = 4
 BILLING_SERVICE = "6F81-5844-456A"
 CATALOG_URL = "https://cloudbilling.googleapis.com/v1/services/%s/skus" % BILLING_SERVICE
 DEFAULT_PRICING = Path(__file__).resolve().parent / "pricing.json"
+# Custom pricing may add exclusions, but cannot relax the placement policy.
+FORBIDDEN_REGIONS = frozenset({"asia-northeast1", "europe-west4", "us-east5"})
 MIN_TTL_MIN = 1
 MAX_TTL_MIN = 240
 DEFAULT_QUEUE_WAIT_MIN = 30
@@ -198,13 +200,26 @@ def zone_region(zone: str) -> str:
     return zone.rsplit("-", 1)[0]
 
 
-def eligible_rates(pricing: Dict[str, Any], family: str, market: str = "spot") -> List[Tuple[Decimal, str]]:
-    found = []
+def region_forbidden(region: str, rec: Optional[Dict[str, Any]]) -> bool:
+    return region in FORBIDDEN_REGIONS or (rec is not None and rec.get("status") == "forbidden")
+
+
+def eligible_zones(
+    pricing: Dict[str, Any], family: str, allow_expensive: bool = False
+) -> Iterator[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
     for zone, meta in pricing["zones"].items():
-        rec = pricing["rates"][family].get(meta["region"])
-        if family in meta["hardware"] and rec and rec.get("status") == "ok":
-            found.append((Decimal(rec[market]), zone))
-    return found
+        region = zone_region(zone)
+        if region != meta["region"] or family not in meta["hardware"]:
+            continue
+        rec = pricing["rates"][family].get(region)
+        if rec is None or region_forbidden(region, rec):
+            continue
+        if rec.get("status") == "ok" or allow_expensive:
+            yield zone, meta, rec
+
+
+def eligible_rates(pricing: Dict[str, Any], family: str, market: str = "spot") -> List[Tuple[Decimal, str]]:
+    return [(Decimal(rec[market]), zone) for zone, _, rec in eligible_zones(pricing, family)]
 
 
 def best_rate(pricing: Dict[str, Any], family: str, market: str = "spot") -> Optional[Decimal]:
@@ -228,6 +243,8 @@ def price_quote(
     family, count, chips = parse_type(pricing, tpu_type)
     region = zone_region(zone)
     rec = pricing["rates"][family].get(region)
+    if region_forbidden(region, rec):
+        raise Refusal("TPU placement in %s is forbidden by policy" % region, "forbidden_region")
     if rec is None:
         raise Refusal("no %s price for region %s: fail closed" % (family, region), "unknown_region")
     ttl = Decimal(str(ttl_min))
@@ -277,11 +294,8 @@ def build_ladder(
 ) -> List[Dict[str, Any]]:
     family, _, chips = parse_type(pricing, tpu_type)
     out = []
-    for zone, meta in pricing["zones"].items():
-        rec = pricing["rates"][family].get(meta["region"])
-        if family not in meta["hardware"] or zone in exclude or rec is None:
-            continue
-        if rec.get("status") != "ok" and not allow_expensive:
+    for zone, meta, rec in eligible_zones(pricing, family, allow_expensive):
+        if zone in exclude:
             continue
         out.append({
             "zone": zone, "region": meta["region"], "rate_usd_per_chip_hr": money(rec[market]), "chips": chips,

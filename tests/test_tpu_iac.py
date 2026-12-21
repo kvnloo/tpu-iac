@@ -23,6 +23,8 @@ LIB = ROOT / "bin" / "tpu_exp_lib.sh"
 sys.path.insert(0, str(SRC))
 from tpu_iac import cli as iac  # noqa: E402
 
+FORBIDDEN_REGIONS = ("asia-northeast1", "europe-west4", "us-east5")
+TPU_TYPES = ("v6e-8", "v5litepod-8", "v5p-8")
 NOW = dt.datetime(2026, 12, 15, 8, 0, tzinfo=dt.timezone.utc)
 EXPIRY = iac.parse_time("2026-12-20T23:59:00Z")
 
@@ -148,17 +150,33 @@ class TestPrice:
         with pytest.raises(iac.Refusal):
             iac.price_quote(pricing, "banana", "us-south1-a", 10)
 
-    @pytest.mark.parametrize("family,zone", [
-        ("v6e-8", "us-east5-a"), ("v6e-8", "europe-west4-a"), ("v6e-8", "asia-northeast1-a"),
-        ("v5litepod-8", "us-south1-a"), ("v5litepod-8", "us-east5-a"), ("v5p-8", "us-west4-a"), ("v5p-8", "europe-west4-a"),
+    @pytest.mark.parametrize("tpu_type", TPU_TYPES)
+    @pytest.mark.parametrize("region", FORBIDDEN_REGIONS)
+    @pytest.mark.parametrize("market", [[], ["--on-demand"]])
+    @pytest.mark.parametrize("override", [[], ["--allow-expensive-zone"]])
+    def test_forbidden_region(self, tpu_type, region, market, override):
+        result = run_cli("price", "--type", tpu_type, "--zone", region + "-a", "--ttl-min", "1", "--json",
+                         *market, *override)
+        assert result.returncode == iac.EXIT_REFUSED
+        assert "REFUSED[forbidden_region]" in result.stderr and region in result.stderr
+
+    @pytest.mark.parametrize("tpu_type,zone", [
+        ("v6e-8", "us-south1-a"), ("v6e-8", "us-east1-d"),
+        ("v5litepod-8", "us-central1-a"), ("v5p-8", "us-central1-a"),
     ])
+    def test_safe_zone(self, tpu_type, zone):
+        result = run_cli("price", "--type", tpu_type, "--zone", zone, "--ttl-min", "1", "--json")
+        assert result.returncode == iac.EXIT_OK
+        assert json.loads(result.stdout)["zone"] == zone
+
+    @pytest.mark.parametrize("family,zone", [("v5litepod-8", "us-south1-a"), ("v5p-8", "us-west4-a")])
     def test_trap_regions_refused(self, pricing, family, zone):
         with pytest.raises(iac.Refusal) as exc:
             iac.price_quote(pricing, family, zone, 10)
         assert exc.value.reason == "trap_region"
 
     def test_trap_override_flag(self, pricing):
-        q = iac.price_quote(pricing, "v6e-8", "us-east5-a", 10, allow_expensive=True)
+        q = iac.price_quote(pricing, "v5litepod-8", "us-south1-a", 10, allow_expensive=True)
         assert q["status"] == "trap"
         assert q["vs_optimal"] > 2
 
@@ -192,13 +210,38 @@ class TestLadder:
     def test_exclude(self, pricing):
         assert self.zones(pricing, "v6e-8", exclude=["us-south1-a"])[0] == "us-east1-d"
 
-    def test_allow_expensive_includes_traps_last(self, pricing):
-        z = self.zones(pricing, "v5litepod-8", allow_expensive=True)
-        assert z[:2] == ["us-central1-a", "us-west1-c"]
+    @pytest.mark.parametrize("tpu_type,expected", [
+        ("v6e-8", ["us-south1-a", "us-east1-d", "us-central1-a", "us-west1-c"]),
+        ("v5litepod-8", ["us-central1-a", "us-west1-c"]),
+        ("v5p-8", ["us-central1-a"]),
+    ])
+    @pytest.mark.parametrize("override", [[], ["--allow-expensive-zone"]])
+    def test_custom_pricing_cannot_enable_forbidden_zones(self, pricing, tmp_path, tpu_type, expected, override):
+        family = tpu_type.split("-")[0]
+        for region in FORBIDDEN_REGIONS:
+            pricing["zones"][region + "-a"] = {"region": region, "hardware": [family]}
+            pricing["rates"][family][region].update(status="ok", spot=0.01)
+        # A custom zone map cannot disguise a forbidden zone as a safe region either.
+        pricing["zones"]["us-east5-b"] = {"region": "us-central1", "hardware": [family]}
+        path = tmp_path / "custom.json"
+        path.write_text(iac.dumps(pricing))
+        result = run_cli("ladder", "--type", tpu_type, "--json", "--pricing", str(path), *override)
+        assert result.returncode == iac.EXIT_OK
+        if override and family == "v5litepod":
+            expected = expected + ["us-south1-a"]
+        assert [entry["zone"] for entry in json.loads(result.stdout)] == expected
+        assert iac.best_rate(pricing, family) > Decimal("0.01")
+        result = run_cli("price", "--type", tpu_type, "--zone", "asia-northeast1-a", "--ttl-min", "1",
+                         *override, env={"TPU_IAC_PRICING": str(path)})
+        assert result.returncode == iac.EXIT_REFUSED
+        assert "REFUSED[forbidden_region]" in result.stderr
 
-    def test_cli(self):
-        out = run_cli("ladder", "--type", "v6e-8", "--json")
-        assert [e["zone"] for e in json.loads(out.stdout)][0] == "us-south1-a"
+    def test_custom_pricing_can_add_a_forbidden_region(self, pricing):
+        pricing["rates"]["v6e"]["us-south1"]["status"] = "forbidden"
+        assert "us-south1-a" not in self.zones(pricing, "v6e-8", allow_expensive=True)
+        with pytest.raises(iac.Refusal) as exc:
+            iac.price_quote(pricing, "v6e-8", "us-south1-a", 10, allow_expensive=True)
+        assert exc.value.reason == "forbidden_region"
 
     def test_cli_empty_after_exclusion_refuses(self):
         out = run_cli("ladder", "--type", "v5p-8", "--exclude-zones", "us-central1-a")
@@ -250,8 +293,9 @@ class TestPreflight:
         after = iac.parse_time("2026-12-21T00:00:00Z")
         assert "credit_expired" in codes(iac.preflight_checks(make_spec(), pricing, after, EXPIRY))
 
-    def test_trap_zone_refused(self, pricing):
-        assert "trap_region" in codes(self.check(pricing, zone="us-east5-a"))
+    @pytest.mark.parametrize("mode", ["direct", "queued"])
+    def test_forbidden_zone_refused(self, pricing, mode):
+        assert "forbidden_region" in codes(self.check(pricing, zone="us-east5-a", mode=mode, allow_expensive=True))
 
     def test_v5litepod_east1_refused(self, pricing):
         r = self.check(pricing, tpu_type="v5litepod-8", zone="us-east1-d")
@@ -264,9 +308,10 @@ class TestPreflight:
         assert r["cost"]["cost_usd"] > 0.5
 
     def test_queueing_unsupported_for_queued_mode(self, pricing):
-        r = self.check(pricing, tpu_type="v5litepod-8", zone="asia-northeast1-a", allow_expensive=True)
+        pricing["rates"]["v5litepod"]["us-central1"]["queueing_supported"] = False
+        r = self.check(pricing, tpu_type="v5litepod-8", zone="us-central1-a")
         assert "queueing_unsupported" in codes(r)
-        r2 = self.check(pricing, tpu_type="v5litepod-8", zone="asia-northeast1-a", allow_expensive=True, mode="direct")
+        r2 = self.check(pricing, tpu_type="v5litepod-8", zone="us-central1-a", mode="direct")
         assert "queueing_unsupported" not in codes(r2)
 
     def test_smoke_cmd_success(self, pricing):
@@ -332,8 +377,8 @@ class TestRawGcloudCommand:
     def test_non_numeric_ttl(self, pricing):
         assert "ttl_label_range" in codes(self.run(pricing, self.GOOD.replace("ttl-min=60", "ttl-min=abc")))
 
-    def test_trap_zone_in_command(self, pricing):
-        assert "trap_region" in codes(self.run(pricing, self.GOOD.replace("us-south1-a", "us-east5-a")))
+    def test_forbidden_zone_in_command(self, pricing):
+        assert "forbidden_region" in codes(self.run(pricing, self.GOOD.replace("us-south1-a", "us-east5-a")))
 
     def test_not_a_tpu_command(self, pricing):
         assert "not_tpu_create" in codes(self.run(pricing, "gcloud compute instances create foo --spot"))
@@ -1813,7 +1858,12 @@ class TestRefreshPricing:
         assert result["changes"] == []
         assert "6F81-5844-456A" in f.urls[0][0]
         assert f.urls[0][1] == "tok"
-        assert json.loads(out.read_text())["rates"]["v6e"]["us-south1"]["spot"] == float(pricing["rates"]["v6e"]["us-south1"]["spot"])
+        refreshed = json.loads(out.read_text())
+        assert refreshed["rates"]["v6e"]["us-south1"]["spot"] == float(pricing["rates"]["v6e"]["us-south1"]["spot"])
+        assert refreshed["credit_expiry"] is None
+        for rates in refreshed["rates"].values():
+            for region in FORBIDDEN_REGIONS:
+                assert rates[region]["status"] == "forbidden"
 
     def test_detects_and_writes_change(self, pricing, tmp_path):
         out = tmp_path / "p.json"
