@@ -155,7 +155,7 @@ def resolve_expiry(arg: Optional[str], pricing: Dict[str, Any]) -> Optional[dt.d
     try:
         return parse_time(str(raw))
     except ValueError:
-        raise Refusal("bad credit expiry %r (want an ISO time like 2026-12-20T23:59:00Z)" % (raw,), "bad_credit_expiry")
+        raise Refusal("bad credit expiry %r (want an ISO time in YYYY-MM-DDTHH:MM:SSZ format)" % (raw,), "bad_credit_expiry")
 
 
 def load_pricing(path: Optional[Any] = None) -> Dict[str, Any]:
